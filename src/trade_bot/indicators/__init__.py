@@ -1,0 +1,1 @@
+"""Pure technical indicator calculations."""

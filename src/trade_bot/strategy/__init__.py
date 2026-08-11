@@ -1,0 +1,1 @@
+"""Pure strategy decision helpers."""
