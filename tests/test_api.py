@@ -2430,6 +2430,7 @@ async def test_manual_testnet_order_preview_success_shape(tmp_path: Path) -> Non
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2521,6 +2522,7 @@ async def test_manual_testnet_order_signal_proposal_preview_is_local_only_and_ne
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2581,6 +2583,7 @@ async def test_strategy_signal_preview_returns_reasoning_without_auto_place(tmp_
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2631,6 +2634,7 @@ async def test_strategy_signal_preview_creates_confirmable_proposal_and_reuses_s
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2686,6 +2690,7 @@ async def test_strategy_signal_preview_fails_closed_outside_testnet_and_audits_b
         execution_mode="paper",
         operator_token=STRONG_OPERATOR_TOKEN,
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2721,6 +2726,7 @@ async def test_strategy_signal_preview_blocks_stale_stored_snapshot_reuse(tmp_pa
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2781,6 +2787,7 @@ async def test_manual_testnet_order_signal_proposal_preview_fails_closed_on_corr
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2838,6 +2845,7 @@ async def test_manual_testnet_order_proposal_confirm_requires_auth_and_exact_pre
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -2991,6 +2999,7 @@ async def test_manual_testnet_order_proposal_confirm_fails_closed(
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3073,6 +3082,7 @@ async def test_manual_testnet_order_proposal_confirm_preserves_proposal_linkage_
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3154,6 +3164,7 @@ async def test_manual_testnet_order_proposal_confirm_returns_bounded_detail(
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3276,6 +3287,7 @@ async def test_manual_testnet_order_place_success_shape_and_sanitization(
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3354,6 +3366,7 @@ async def test_manual_testnet_order_status_open_orders_and_cancel_success(
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3486,6 +3499,7 @@ async def test_manual_testnet_order_status_and_audit_surfaces_stay_available_wit
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3581,6 +3595,7 @@ async def test_manual_testnet_order_place_http_detail_includes_bounded_exchange_
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -3705,6 +3720,7 @@ async def test_manual_testnet_order_preserves_http_behavior_when_audit_write_fai
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
@@ -4926,6 +4942,7 @@ def _autopilot_operator_settings(tmp_path: Path) -> Settings:
         operational_pause_file=str(tmp_path / "pause.json"),
         autopilot_audit_file=str(tmp_path / "autopilot_audit.jsonl"),
         autopilot_state_file=str(tmp_path / "autopilot_state.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
     )
 
 
@@ -5311,6 +5328,53 @@ async def test_operator_audit_view_includes_autopilot_runtime_audits(
     assert any(
         entry["entry_type"] == "autopilot_runtime_audit"
         and entry["entry_id"] == "autopilot-audit-1"
+        for entry in payload["entries"]
+    )
+
+
+async def test_operator_audit_view_reads_snapshot_builder_audit_records(
+    tmp_path: Path,
+) -> None:
+    """Regression: the operator audit view must tolerate non-empty snapshot-builder
+    audit stores. Records carry `created_at` (the build completion time), not
+    `completed_at` — reading the wrong key was crashing the endpoint (KeyError)
+    as soon as the first real record existed."""
+    from datetime import UTC, datetime
+
+    from trade_bot.operations.snapshot_builder import (
+        LocalSnapshotBuilderAuditRepository,
+        SnapshotBuilderAttemptStatus,
+        SnapshotBuilderAuditRecord,
+    )
+
+    settings = _autopilot_operator_settings(tmp_path)
+    LocalSnapshotBuilderAuditRepository(
+        tmp_path / "snapshot_builder_audit.jsonl"
+    ).append(
+        SnapshotBuilderAuditRecord(
+            audit_id="sb-audit-1",
+            created_at=datetime(2026, 8, 11, 1, 0, tzinfo=UTC),
+            status=SnapshotBuilderAttemptStatus.BUILT,
+            reason="built for regression test",
+            warmup_closed_candles=30,
+            four_hour_closed_candles=32,
+            one_hour_closed_candles=127,
+            warmup_shortfall=0,
+            field_shortfall_engines=(),
+        )
+    )
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/operator/audit")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert any(
+        entry["entry_type"] == "snapshot_builder_audit"
+        and entry["entry_id"] == "sb-audit-1"
         for entry in payload["entries"]
     )
 

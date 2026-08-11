@@ -5643,7 +5643,7 @@ def _snapshot_builder_audit_entries(
                 "entry_type": "snapshot_builder_audit",
                 "entry_id": payload["audit_id"],
                 "action": payload["status"],
-                "created_at": payload["completed_at"],
+                "created_at": payload["created_at"],
                 "details": cast("dict[str, object]", _sanitize_public_value(payload)),
             }
         )

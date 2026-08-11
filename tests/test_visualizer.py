@@ -498,6 +498,7 @@ async def test_visualizer_state_endpoint_renders_running_autopilot(tmp_path: Pat
         operational_pause_file=str(tmp_path / "pause.json"),
         autopilot_audit_file=str(tmp_path / "autopilot_audit.jsonl"),
         autopilot_state_file=str(tmp_path / "autopilot_state.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         autopilot={"enabled": True},
     )
     transport = ASGITransport(app=app)
