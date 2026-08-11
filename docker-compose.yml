@@ -1,0 +1,37 @@
+services:
+  app:
+    build: .
+    environment:
+      APP_NAME: trade-bot
+      APP_ENV: docker
+      EXECUTION_MODE: backtest
+      # Local compose-only placeholder credentials; replace outside local development.
+      DATABASE_URL: postgresql+asyncpg://trade_bot:trade_bot@postgres:5432/trade_bot
+      BINANCE_API_KEY: ""
+      BINANCE_API_SECRET: ""
+      BINANCE_BASE_URL: https://testnet.binance.vision
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      # Local compose-only placeholder credentials; replace outside local development.
+      POSTGRES_USER: trade_bot
+      POSTGRES_PASSWORD: trade_bot
+      POSTGRES_DB: trade_bot
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trade_bot -d trade_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
