@@ -376,8 +376,14 @@ def _build_timeframe_snapshot(
             if last_index >= 1
             else Decimal("0")
         )
-        squeeze_active = bool(squeeze.squeeze_active[last_index])
-        squeeze_released = bool(squeeze.squeeze_released[last_index])
+        if last_index < 0:
+            shortfall_engines.append("previous_momentum")
+        squeeze_active = (
+            bool(squeeze.squeeze_active[last_index]) if last_index >= 0 else False
+        )
+        squeeze_released = (
+            bool(squeeze.squeeze_released[last_index]) if last_index >= 0 else False
+        )
 
     if dow is None:
         structure = StructureClassification.UNKNOWN
@@ -390,13 +396,13 @@ def _build_timeframe_snapshot(
         break_of_structure = dow.break_of_structure
         change_of_character = dow.change_of_character
 
-    latest = klines[last_index]
+    latest = klines[last_index] if last_index >= 0 else None
     snapshot = TimeframeSnapshot(
         timeframe=timeframe,
         current_index=last_index,
-        close=latest.close,
-        high=latest.high,
-        low=latest.low,
+        close=latest.close if latest is not None else Decimal("0"),
+        high=latest.high if latest is not None else Decimal("0"),
+        low=latest.low if latest is not None else Decimal("0"),
         ema_fast=ema_fast,
         ema_mid=ema_mid,
         ema_slow=ema_slow,
@@ -412,8 +418,12 @@ def _build_timeframe_snapshot(
         squeeze_released=squeeze_released,
         momentum=momentum,
         previous_momentum=previous_momentum,
-        nearest_support=_nearest_level(levels, latest.close, "support"),
-        nearest_resistance=_nearest_level(levels, latest.close, "resistance"),
+        nearest_support=(
+            _nearest_level(levels, latest.close, "support") if latest is not None else None
+        ),
+        nearest_resistance=(
+            _nearest_level(levels, latest.close, "resistance") if latest is not None else None
+        ),
         last_swing_low=_last_swing(available, "low"),
         last_swing_high=_last_swing(available, "high"),
         wyckoff=wyckoff.classification if wyckoff is not None else "neutral",

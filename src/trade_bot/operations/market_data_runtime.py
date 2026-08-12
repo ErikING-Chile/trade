@@ -589,10 +589,14 @@ async def fetch_klines(
             http_status_code=response.status_code,
             response_size_bytes=len(response.content),
             kline_count=len(closed_klines),
-            response_metadata={
-                "first_open_time": closed_klines[0].opened_at.isoformat(),
-                "last_close_time": closed_klines[-1].close_time.isoformat(),
-            },
+            response_metadata=(
+                {
+                    "first_open_time": closed_klines[0].opened_at.isoformat(),
+                    "last_close_time": closed_klines[-1].close_time.isoformat(),
+                }
+                if closed_klines
+                else None
+            ),
         )
     )
     return MarketDataFetchResult(

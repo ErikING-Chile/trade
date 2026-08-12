@@ -208,6 +208,84 @@ async def test_1d_context_fetch_uses_1d_interval_in_4h_mode(
     assert result.interval == "1d"
 
 
+async def test_1d_context_empty_payload_degrades_without_crash_in_4h_mode(
+    tmp_path: Path,
+) -> None:
+    """REL-001: the 1d context op has no minimum floor (TFS-02); an empty
+    transport payload must not crash the SUCCEEDED audit path with an
+    IndexError — it degrades to an empty closed-candle window instead."""
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "4h"},
+        market_data_runtime={
+            "enabled": True,
+            "timeout_seconds": 1.0,
+            "minimum_interval_seconds": 1.0,
+        },
+    )
+
+    result = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_1d",
+        transport=FakeKlinesTransport(payload=[]),
+        now=datetime.fromtimestamp(FAKE_KLINES_BASE_OPEN_MS / 1000, tz=UTC),
+    )
+
+    assert result.status is MarketDataAttemptStatus.SUCCEEDED
+    assert result.klines == ()
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is MarketDataAttemptStatus.SUCCEEDED
+    assert latest.kline_count == 0
+    assert latest.response_metadata is None
+
+
+async def test_1d_context_forming_only_payload_degrades_without_crash_in_4h_mode(
+    tmp_path: Path,
+) -> None:
+    """REL-001: a 1d context payload whose only candles are still forming is a
+    zero-closed-candle window when the floor is None; the SUCCEEDED audit path
+    must not index into the empty list."""
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "4h"},
+        market_data_runtime={
+            "enabled": True,
+            "timeout_seconds": 1.0,
+            "minimum_interval_seconds": 1.0,
+        },
+    )
+    transport = FakeKlinesTransport(
+        payload=make_klines_payload(count=1, forming=True, interval_seconds=86400)
+    )
+    # now sits before every close_time, so both rows are dropped as forming.
+    now = datetime.fromtimestamp(FAKE_KLINES_BASE_OPEN_MS / 1000, tz=UTC)
+
+    result = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_1d",
+        transport=transport,
+        now=now,
+    )
+
+    assert len(transport.payload) == 2
+    assert result.status is MarketDataAttemptStatus.SUCCEEDED
+    assert result.klines == ()
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is MarketDataAttemptStatus.SUCCEEDED
+    assert latest.kline_count == 0
+    assert latest.response_metadata is None
+
+
 async def test_fetch_klines_fails_closed_when_runtime_disabled(
     tmp_path: Path,
     fake_klines_transport: FakeKlinesTransport,

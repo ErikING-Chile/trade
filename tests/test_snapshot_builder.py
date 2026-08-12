@@ -435,3 +435,63 @@ def test_build_snapshot_1d_context_degrades_without_hard_reject(
     assert degrade_engines.issubset(set(latest.field_shortfall_engines))
     assert snapshot.one_hour.ema_slow == Decimal("0")
     assert snapshot.one_hour.atr == Decimal("0")
+
+
+def test_build_snapshot_empty_1d_context_degrades_without_crash(
+    tmp_path: Path,
+) -> None:
+    """REL-001: a zero-candle 1d context in 4h mode (empty payload or every
+    candle still forming upstream) must not crash the build at the latest-candle
+    index; the snapshot degrades to safe defaults with every engine recorded as
+    shortfall (TFS-02/SB-4)."""
+    audits = LocalSnapshotBuilderAuditRepository(tmp_path / "snapshot_builder_audit.jsonl")
+    mode = TRADING_TIMEFRAME_MODES["4h"]
+    context_klines: list[ClosedKline] = []
+    setup_klines = _klines(
+        count=30, interval_seconds=FOUR_HOUR_INTERVAL_SECONDS, base_open_ms=0
+    )
+    now = setup_klines[-1].close_time
+
+    snapshot = build_snapshot(
+        _settings(),
+        context_klines,
+        setup_klines,
+        audits=audits,
+        now=now,
+        mode=mode,
+    )
+
+    assert snapshot.one_hour.timeframe == "1d"  # context in the non-4h slot (D5)
+    assert snapshot.four_hour.timeframe == "4h"  # setup in the 4h slot (D5)
+    assert snapshot.one_hour.closed is True
+    assert snapshot.four_hour.closed is True
+    # The context snapshot degrades to safe defaults instead of crashing.
+    assert snapshot.one_hour.current_index == -1
+    assert snapshot.one_hour.close == Decimal("0")
+    assert snapshot.one_hour.high == Decimal("0")
+    assert snapshot.one_hour.low == Decimal("0")
+    assert snapshot.one_hour.ema_slow == Decimal("0")
+    assert snapshot.one_hour.structure is StructureClassification.UNKNOWN
+    assert snapshot.one_hour.trend is TrendClassification.UNKNOWN
+    assert snapshot.one_hour.wyckoff == "neutral"
+    # The setup snapshot stays a real, fully-populated build.
+    assert snapshot.four_hour.current_index == 29
+    assert snapshot.four_hour.close == setup_klines[-1].close
+
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is SnapshotBuilderAttemptStatus.BUILT
+    assert latest.warmup_shortfall == 0
+    assert latest.timeframe_counts == {"1d": 0, "4h": 30}
+    degrade_engines = {
+        "ema_fast",
+        "ema_mid",
+        "ema_slow",
+        "atr",
+        "adx",
+        "plus_di",
+        "minus_di",
+        "momentum",
+        "previous_momentum",
+    }
+    assert degrade_engines.issubset(set(latest.field_shortfall_engines))
