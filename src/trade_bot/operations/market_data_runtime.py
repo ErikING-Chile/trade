@@ -18,8 +18,11 @@ MARKET_DATA_RUNTIME_PHASE = "phase_43_market_autopilot_market_data"
 MARKET_DATA_RUNTIME_AUDIT_KIND = "binance_spot_testnet_market_data_klines"
 MARKET_DATA_KLINES_ENDPOINT_PATH = "/api/v3/klines"
 MARKET_DATA_OPERATIONS: dict[str, str] = {
-    "klines_4h": "4h",
+    # Timeframe-selector modes (TFS-03/D4): setup+context pair per mode.
+    "klines_5m": "5m",
     "klines_1h": "1h",
+    "klines_4h": "4h",
+    "klines_1d": "1d",
 }
 
 
@@ -542,7 +545,7 @@ async def fetch_klines(
         closed_klines = _closed_klines_from_response(
             response,
             cutoff=fetched_at,
-            minimum_klines=runtime_settings.minimum_klines,
+            minimum_klines=_minimum_klines_for(settings=settings, operation=operation),
         )
     except ValueError as exc:
         record = audits.append(
@@ -763,11 +766,27 @@ def _response_row_count(response: httpx.Response) -> int | None:
     return len(payload) if isinstance(payload, list) else None
 
 
+def _minimum_klines_for(*, settings: Settings, operation: str) -> int | None:
+    """Per-operation warmup floor from the active trading mode (TFS-03/D8).
+
+    The setup operation requires the setup warmup floor; the context
+    operation requires the context floor when the mode defines one (the
+    4h mode has no context floor). The bounded runtime setting remains
+    the fallback for any other operation.
+    """
+    mode = settings.trading_mode
+    if operation == mode.setup_operation:
+        return mode.setup_warmup_floor
+    if operation == mode.context_operation:
+        return mode.context_minimum_klines
+    return settings.market_data_runtime.minimum_klines
+
+
 def _closed_klines_from_response(
     response: httpx.Response,
     *,
     cutoff: datetime,
-    minimum_klines: int,
+    minimum_klines: int | None,
 ) -> list[ClosedKline]:
     try:
         payload = response.json()
@@ -799,7 +818,7 @@ def _closed_klines_from_response(
         if close_time <= cutoff:
             parsed.append(kline)
 
-    if len(parsed) < minimum_klines:
+    if minimum_klines is not None and len(parsed) < minimum_klines:
         raise ValueError(
             f"Market data klines returned insufficient closed candles ({len(parsed)}); "
             f"at least {minimum_klines} are required"

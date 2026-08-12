@@ -100,6 +100,114 @@ async def test_fetch_klines_1h_uses_one_hour_interval(tmp_path: Path) -> None:
     assert "interval=1h" in transport.calls[0][0]
 
 
+# --- Timeframe selector: TFS-03 (T5/T6, D4/D8) ---
+
+
+def _five_minute_settings() -> Settings:
+    return Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "5m"},
+        market_data_runtime={
+            "enabled": True,
+            "timeout_seconds": 1.0,
+            "minimum_interval_seconds": 1.0,
+        },
+    )
+
+
+async def test_5m_mode_exposes_context_and_setup_kline_operations(
+    tmp_path: Path,
+    klines_fetch_now,
+) -> None:
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = _five_minute_settings()
+    assert settings.market_data_runtime.available_operations == (
+        "klines_5m",
+        "klines_1h",
+    )
+
+    context = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_1h",
+        transport=FakeKlinesTransport(),
+        now=klines_fetch_now(count=300, forming=False),
+    )
+    # Local rate limiter keys off the real clock; wait out the 1s window.
+    time.sleep(1.1)
+    setup = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_5m",
+        transport=FakeKlinesTransport(
+            payload=make_klines_payload(interval_seconds=300)
+        ),
+        # Past the local rate-limit window (300s) relative to the context fetch.
+        now=klines_fetch_now(count=300, forming=False) + timedelta(seconds=301),
+    )
+
+    assert context.interval == "1h"
+    assert setup.interval == "5m"
+    assert setup.status is MarketDataAttemptStatus.SUCCEEDED
+
+
+async def test_out_of_mode_kline_operation_is_blocked_in_1h_setup_mode(
+    tmp_path: Path,
+) -> None:
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = _settings()  # 1h setup -> allowlist (klines_1h, klines_4h)
+
+    with pytest.raises(MarketDataRuntimeError) as exc_info:
+        await fetch_klines(
+            settings,
+            audits=audits,
+            operation="klines_5m",
+            transport=FakeKlinesTransport(),
+            now=_now_at(300, forming=False),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "not in the approved Phase 43 allowlist" in str(exc_info.value)
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is MarketDataAttemptStatus.BLOCKED
+
+
+async def test_1d_context_fetch_uses_1d_interval_in_4h_mode(
+    tmp_path: Path,
+) -> None:
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "4h"},
+        market_data_runtime={
+            "enabled": True,
+            "timeout_seconds": 1.0,
+            "minimum_interval_seconds": 1.0,
+        },
+    )
+
+    result = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_1d",
+        transport=FakeKlinesTransport(
+            payload=make_klines_payload(interval_seconds=86400)
+        ),
+        # Boundary after the last closed daily candle (base + 300 * 86400s).
+        now=datetime.fromtimestamp(
+            (1760000000000 + 300 * 86400 * 1000) / 1000, tz=UTC
+        ),
+    )
+
+    assert result.status is MarketDataAttemptStatus.SUCCEEDED
+    assert result.interval == "1d"
+
+
 async def test_fetch_klines_fails_closed_when_runtime_disabled(
     tmp_path: Path,
     fake_klines_transport: FakeKlinesTransport,
@@ -151,7 +259,27 @@ async def test_fetch_klines_requires_testnet_execution_mode(tmp_path: Path) -> N
     assert latest.status is MarketDataAttemptStatus.BLOCKED
 
 
-async def test_fetch_klines_rejects_fewer_than_250_closed_klines(tmp_path: Path) -> None:
+async def test_fetch_klines_context_floor_is_sixty_closed_klines_in_1h_mode(
+    tmp_path: Path,
+) -> None:
+    audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
+    settings = _settings()  # 1h setup -> context (klines_4h) floor 60 (TFS-03/D8)
+
+    result = await fetch_klines(
+        settings,
+        audits=audits,
+        operation="klines_4h",
+        transport=FakeKlinesTransport(count=200),
+        now=_now_at(200, forming=False),
+    )
+
+    assert result.status is MarketDataAttemptStatus.SUCCEEDED
+    assert len(result.klines) == 200
+
+
+async def test_fetch_klines_rejects_fewer_than_250_closed_setup_klines(
+    tmp_path: Path,
+) -> None:
     audits = LocalMarketDataAuditRepository(tmp_path / "market_data_audit.jsonl")
     settings = _settings()
 
@@ -159,7 +287,7 @@ async def test_fetch_klines_rejects_fewer_than_250_closed_klines(tmp_path: Path)
         await fetch_klines(
             settings,
             audits=audits,
-            operation="klines_4h",
+            operation="klines_1h",  # setup op: 250-candle warmup floor (TFS-03/D8)
             transport=FakeKlinesTransport(count=200),
             now=_now_at(200, forming=False),
         )

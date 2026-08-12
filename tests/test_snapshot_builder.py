@@ -11,6 +11,7 @@ import pytest
 from conftest import FAKE_KLINES_BASE_OPEN_MS
 
 from trade_bot.core.config import SnapshotBuilderSettings
+from trade_bot.core.timeframes import TRADING_TIMEFRAME_MODES
 from trade_bot.indicators.moving_averages import ema
 from trade_bot.operations.market_data_runtime import ClosedKline
 from trade_bot.operations.snapshot_builder import (
@@ -18,6 +19,7 @@ from trade_bot.operations.snapshot_builder import (
     SnapshotBuilderAttemptStatus,
     SnapshotBuilderRuntimeError,
     build_snapshot,
+    snapshot_builder_audit_record_from_dict,
 )
 from trade_bot.strategy.models import (
     MultiTimeframeSnapshot,
@@ -293,3 +295,143 @@ def test_build_snapshot_field_shortfall_only_for_truly_missing_engines(
     assert latest is not None
     assert latest.status is SnapshotBuilderAttemptStatus.BUILT
     assert latest.field_shortfall_engines == ("ema_slow", "adx") * 2
+
+
+# --- Timeframe selector: TFS-04 (T7/T8, D5/D6) ---
+
+
+def test_build_snapshot_5m_mode_builds_context_1h_setup_5m_pair(
+    tmp_path: Path,
+) -> None:
+    """TFS-04: in 5m mode the pair is context 1h + setup 5m; slots keep the
+    storage names (D5) and the audit records per-timeframe counts (D6)."""
+    audits = LocalSnapshotBuilderAuditRepository(tmp_path / "snapshot_builder_audit.jsonl")
+    mode = TRADING_TIMEFRAME_MODES["5m"]
+    context_klines = _klines(
+        count=300, interval_seconds=ONE_HOUR_INTERVAL_SECONDS, base_open_ms=0
+    )
+    setup_klines = _klines(count=300, interval_seconds=300)
+    now = max(context_klines[-1].close_time, setup_klines[-1].close_time)
+
+    snapshot = build_snapshot(
+        _settings(),
+        context_klines,
+        setup_klines,
+        audits=audits,
+        now=now,
+        mode=mode,
+    )
+
+    assert snapshot.one_hour.timeframe == "1h"  # context slot (D5)
+    assert snapshot.four_hour.timeframe == "5m"  # setup slot (D5)
+    assert snapshot.one_hour.closed is True
+    assert snapshot.four_hour.closed is True
+
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is SnapshotBuilderAttemptStatus.BUILT
+    assert latest.warmup_shortfall == 0
+    # Legacy slot counts stay; timeframe_counts is additive per timeframe (D6).
+    assert latest.four_hour_closed_candles == 300
+    assert latest.one_hour_closed_candles == 300
+    assert latest.timeframe_counts == {"1h": 300, "5m": 300}
+
+
+def test_build_snapshot_1h_mode_timeframe_counts_are_additive(tmp_path: Path) -> None:
+    """TFS-04: 1h mode keeps the 4h-context/1h-setup pair with legacy audit
+    fields intact and adds the per-timeframe count map."""
+    audits = LocalSnapshotBuilderAuditRepository(tmp_path / "snapshot_builder_audit.jsonl")
+    mode = TRADING_TIMEFRAME_MODES["1h"]
+    klines_4h = _klines(count=300, interval_seconds=FOUR_HOUR_INTERVAL_SECONDS)
+    klines_1h = _klines(
+        count=300, interval_seconds=ONE_HOUR_INTERVAL_SECONDS, base_open_ms=0
+    )
+    now = max(klines_4h[-1].close_time, klines_1h[-1].close_time)
+
+    snapshot = build_snapshot(
+        _settings(),
+        klines_4h,
+        klines_1h,
+        audits=audits,
+        now=now,
+        mode=mode,
+    )
+
+    assert snapshot.four_hour.timeframe == "4h"  # context
+    assert snapshot.one_hour.timeframe == "1h"  # setup
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.four_hour_closed_candles == 300
+    assert latest.one_hour_closed_candles == 300
+    assert latest.timeframe_counts == {"4h": 300, "1h": 300}
+
+
+def test_snapshot_builder_audit_from_dict_tolerates_legacy_jsonl() -> None:
+    """TFS-04: pre-selector JSONL lines (no timeframe_counts key) still parse,
+    defaulting the additive field to an empty map."""
+    legacy_payload = {
+        "audit_id": "sb-legacy",
+        "created_at": "2025-01-01T00:00:00+00:00",
+        "status": "built",
+        "reason": "",
+        "warmup_closed_candles": 250,
+        "four_hour_closed_candles": 300,
+        "one_hour_closed_candles": 300,
+        "warmup_shortfall": 0,
+        "field_shortfall_engines": [],
+    }
+
+    record = snapshot_builder_audit_record_from_dict(legacy_payload)
+
+    assert record.timeframe_counts == {}
+    assert record.four_hour_closed_candles == 300
+    assert record.status is SnapshotBuilderAttemptStatus.BUILT
+
+
+def test_build_snapshot_1d_context_degrades_without_hard_reject(
+    tmp_path: Path,
+) -> None:
+    """TFS-02 risk: a young 1d context (5 candles) never hard-rejects in 4h
+    mode; the snapshot builds with per-engine shortfalls recorded."""
+    audits = LocalSnapshotBuilderAuditRepository(tmp_path / "snapshot_builder_audit.jsonl")
+    mode = TRADING_TIMEFRAME_MODES["4h"]
+    context_klines = _klines(count=5, interval_seconds=86400)
+    setup_klines = _klines(
+        count=30, interval_seconds=FOUR_HOUR_INTERVAL_SECONDS, base_open_ms=0
+    )
+    now = max(context_klines[-1].close_time, setup_klines[-1].close_time)
+
+    snapshot = build_snapshot(
+        _settings(),
+        context_klines,
+        setup_klines,
+        audits=audits,
+        now=now,
+        mode=mode,
+    )
+
+    assert snapshot.one_hour.timeframe == "1d"  # context in the non-4h slot (D5)
+    assert snapshot.four_hour.timeframe == "4h"  # setup in the 4h slot (D5)
+    assert snapshot.one_hour.closed is True
+    assert snapshot.four_hour.closed is True
+
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is SnapshotBuilderAttemptStatus.BUILT
+    assert latest.warmup_shortfall == 0
+    assert latest.timeframe_counts == {"1d": 5, "4h": 30}
+    # Engines that cannot compute on 5 candles must be recorded, never fatal.
+    degrade_engines = {
+        "ema_fast",
+        "ema_mid",
+        "ema_slow",
+        "atr",
+        "adx",
+        "plus_di",
+        "minus_di",
+        "momentum",
+        "previous_momentum",
+    }
+    assert degrade_engines.issubset(set(latest.field_shortfall_engines))
+    assert snapshot.one_hour.ema_slow == Decimal("0")
+    assert snapshot.one_hour.atr == Decimal("0")
