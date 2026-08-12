@@ -116,6 +116,38 @@ def test_1h_setup_rejects_wrong_timeframe_in_audit() -> None:
     assert "snapshot timeframe is 1h" in audit.conditions_failed
 
 
+# --- Timeframe selector: TFS-05 (T9/T10, D7) ---
+
+
+def test_1h_context_passes_when_expected_timeframe_is_1h() -> None:
+    """TFS-05: the context role check follows the active mode's context TF."""
+    passed = evaluate_long_context(snapshot(timeframe="1h"), expected_timeframe="1h")
+
+    assert passed.passed is True
+    assert "1h candle is closed" in passed.conditions_passed
+    assert "snapshot timeframe is 1h" in passed.conditions_passed
+    assert "1h trend is bullish" in passed.conditions_passed
+
+
+def test_5m_setup_passes_when_expected_timeframe_is_5m() -> None:
+    """TFS-05: the setup role check follows the active mode's setup TF."""
+    passed = evaluate_long_setup(snapshot(timeframe="5m"), expected_timeframe="5m")
+
+    assert passed.passed is True
+    assert "5m candle is closed" in passed.conditions_passed
+    assert "snapshot timeframe is 5m" in passed.conditions_passed
+    assert "5m momentum is improving" in passed.conditions_passed
+
+
+def test_4h_setup_passes_when_expected_timeframe_is_4h() -> None:
+    """TFS-05: the 4h setup mode labels its checks with the setup TF."""
+    passed = evaluate_long_setup(snapshot(timeframe="4h"), expected_timeframe="4h")
+
+    assert passed.passed is True
+    assert "4h candle is closed" in passed.conditions_passed
+    assert "4h close is above slow EMA" in passed.conditions_passed
+
+
 def test_pullback_prioritized_audit_and_rejection() -> None:
     signal = evaluate_pullback_trigger(snapshot(nearest_support=d("98")), stop=d("94"))
     rejection = evaluate_pullback_trigger(snapshot(low=d("100"), ema_fast=d("97")), stop=d("101"))

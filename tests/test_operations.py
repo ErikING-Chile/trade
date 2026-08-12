@@ -5210,7 +5210,11 @@ def _strategy_snapshot(timeframe: str, **overrides: object) -> TimeframeSnapshot
 
 def test_strategy_signal_preview_returns_no_signal_reasoning_without_proposal() -> None:
     evaluation = evaluate_strategy_signal_preview(
-        settings=Settings(execution_mode="testnet"),
+        settings=Settings(
+            execution_mode="testnet",
+            # Regression baseline: 1h setup / 4h context (TFS-09).
+            trading={"setup_timeframe": "1h"},
+        ),
         input_payload=StrategySignalEvaluationInput(
             four_hour=_strategy_snapshot("4h"),
             one_hour=_strategy_snapshot(
@@ -5246,14 +5250,41 @@ def test_strategy_signal_preview_requires_testnet_mode() -> None:
             snapshot_source="operator_provided_snapshot",
             evaluated_at=datetime(2026, 8, 2, 0, 1, tzinfo=UTC),
         )
-
     assert exc_info.value.reason_code.value == "testnet_only"
     assert exc_info.value.status_code == 403
 
 
+def test_strategy_signal_preview_5m_mode_labels_entry_source_and_checks() -> None:
+    """TFS-05: in 5m mode the setup is 5m, so the entry basis and the setup
+    check labels must use the 5m timeframe (1h context accepted)."""
+    evaluation = evaluate_strategy_signal_preview(
+        settings=Settings(execution_mode="testnet", trading={"setup_timeframe": "5m"}),
+        input_payload=StrategySignalEvaluationInput(
+            # Slots keep storage names (D5): setup 5m in the four_hour slot,
+            # context 1h in the one_hour slot.
+            four_hour=_strategy_snapshot("5m"),
+            one_hour=_strategy_snapshot("1h"),
+        ),
+        snapshot_source="operator_provided_snapshot",
+        evaluated_at=datetime(2026, 8, 2, 0, 2, tzinfo=UTC),
+    )
+
+    price_basis = cast(dict[str, object], evaluation.explanation["price_basis"])
+    assert price_basis["entry_source"] == "5m.close"
+    strategy_payload = cast(dict[str, object], evaluation.strategy)
+    passed_checks = cast(list[str], strategy_payload["passed_checks"])
+    assert any(check == "1h candle is closed" for check in passed_checks)
+    assert any(check == "5m candle is closed" for check in passed_checks)
+    assert any(check == "5m momentum is improving" for check in passed_checks)
+
+
 def test_strategy_signal_preview_creates_bounded_preview_metadata() -> None:
     evaluation = evaluate_strategy_signal_preview(
-        settings=Settings(execution_mode="testnet"),
+        settings=Settings(
+            execution_mode="testnet",
+            # Regression baseline: 1h setup / 4h context (TFS-09).
+            trading={"setup_timeframe": "1h"},
+        ),
         input_payload=StrategySignalEvaluationInput(
             four_hour=_strategy_snapshot(
                 "4h",

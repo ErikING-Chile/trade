@@ -11,20 +11,37 @@ from trade_bot.strategy.models import (
 )
 
 
-def evaluate_long_setup(snapshot: TimeframeSnapshot) -> ConditionAudit:
+def evaluate_long_setup(
+    snapshot: TimeframeSnapshot, *, expected_timeframe: str = "1h"
+) -> ConditionAudit:
+    """Evaluate the setup role (TFS-05/D7).
+
+    The expected timeframe is the active mode's setup timeframe; every
+    condition label carries that timeframe, so audits stay human-readable in
+    every mode while the 1h default preserves the pre-selector behavior.
+    """
     passed: list[str] = []
     failed: list[str] = []
     checks = (
-        (snapshot.timeframe == "1h", "snapshot timeframe is 1h"),
-        (snapshot.closed, "1h candle is closed"),
-        (snapshot.structure.value in {"bullish", "lateral"}, "1h structure allows long setup"),
-        (snapshot.close > snapshot.ema_slow, "1h close is above slow EMA"),
+        (
+            snapshot.timeframe == expected_timeframe,
+            f"snapshot timeframe is {expected_timeframe}",
+        ),
+        (snapshot.closed, f"{expected_timeframe} candle is closed"),
+        (
+            snapshot.structure.value in {"bullish", "lateral"},
+            f"{expected_timeframe} structure allows long setup",
+        ),
+        (snapshot.close > snapshot.ema_slow, f"{expected_timeframe} close is above slow EMA"),
         (
             snapshot.adx >= 20 and snapshot.plus_di > snapshot.minus_di,
-            "1h directional force supports long setup",
+            f"{expected_timeframe} directional force supports long setup",
         ),
-        (snapshot.momentum_rising or snapshot.squeeze_released, "1h momentum is improving"),
-        (snapshot.atr > 0, "1h ATR is available"),
+        (
+            snapshot.momentum_rising or snapshot.squeeze_released,
+            f"{expected_timeframe} momentum is improving",
+        ),
+        (snapshot.atr > 0, f"{expected_timeframe} ATR is available"),
     )
     for condition, label in checks:
         (passed if condition else failed).append(label)

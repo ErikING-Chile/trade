@@ -54,8 +54,6 @@ AUTOPILOT_ORDER_MAX_NOTIONAL = Decimal("25.00")
 AUTOPILOT_ORDER_QUANTITY_SCALE = 8
 AUTOPILOT_ORDER_PRICE_SCALE = 2
 AUTOPILOT_SNAPSHOT_SOURCE = "autopilot"
-AUTOPILOT_KLINES_1H_OPERATION = "klines_1h"
-AUTOPILOT_KLINES_4H_OPERATION = "klines_4h"
 
 
 class AutopilotRunStatus(StrEnum):
@@ -1180,23 +1178,24 @@ class AutopilotRuntime:
         # Reconciliation may have transitioned the state (pending -> position);
         # re-read so the rest of the cycle works on the persisted truth.
         state = self._state_repo.get_state()
-        one_hour_result = await fetch_klines(
+        mode = self._settings.trading_mode
+        setup_result = await fetch_klines(
             self._settings,
             audits=self._klines_audits_1h,
-            operation=AUTOPILOT_KLINES_1H_OPERATION,
+            operation=mode.setup_operation,
             transport=self._klines_transport,
             now=now,
         )
-        four_hour_result = await fetch_klines(
+        context_result = await fetch_klines(
             self._settings,
             audits=self._klines_audits_4h,
-            operation=AUTOPILOT_KLINES_4H_OPERATION,
+            operation=mode.context_operation,
             transport=self._klines_transport,
             now=now,
         )
-        latest_close = (
-            one_hour_result.klines[-1].close_time if one_hour_result.klines else None
-        )
+        # The cadence gate watches the SETUP close only (TFS-06/D10): a new
+        # macro-context close (e.g. 1d in 4h mode) never triggers a cycle.
+        latest_close = setup_result.klines[-1].close_time if setup_result.klines else None
         if (
             latest_close is not None
             and state.last_candle_close_time is not None
@@ -1209,7 +1208,7 @@ class AutopilotRuntime:
                     operation="cycle",
                     status=AutopilotAttemptStatus.CYCLE_SKIPPED,
                     reason=(
-                        "no new closed 1h candle since "
+                        f"no new closed {mode.setup_timeframe} candle since "
                         f"{state.last_candle_close_time.isoformat()}"
                     ),
                     run_id=run_id,
@@ -1222,12 +1221,12 @@ class AutopilotRuntime:
             return AutopilotCycleResult(
                 status=AutopilotAttemptStatus.CYCLE_SKIPPED, audit_record=record
             )
-        if state.open_position is not None and one_hour_result.klines:
+        if state.open_position is not None and setup_result.klines:
             exit_result = await self._evaluate_exit(
                 state,
                 run_id=run_id,
                 latest_close=latest_close,
-                latest_price=one_hour_result.klines[-1].close,
+                latest_price=setup_result.klines[-1].close,
             )
             if exit_result is not None:
                 return exit_result
@@ -1243,10 +1242,11 @@ class AutopilotRuntime:
             )
         snapshot = build_snapshot(
             self._settings.snapshot_builder,
-            list(four_hour_result.klines),
-            list(one_hour_result.klines),
+            list(context_result.klines),
+            list(setup_result.klines),
             audits=self._snapshot_audits,
             now=now,
+            mode=mode,
         )
         evaluation = self._evaluate(
             settings=self._settings,

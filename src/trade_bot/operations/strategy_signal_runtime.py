@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from trade_bot.core.config import Settings
+from trade_bot.core.timeframes import resolve_snapshot_roles
 from trade_bot.operations.manual_testnet_order_runtime import (
     MANUAL_TESTNET_ORDER_MAX_QUANTITY,
     MANUAL_TESTNET_SIGNAL_PREVIEW_MAX_NOTIONAL,
@@ -235,15 +236,25 @@ def evaluate_strategy_signal_preview(
     if evaluated.tzinfo is None:
         raise ValueError("evaluated_at must be timezone-aware")
 
-    four_hour_context = evaluate_long_context(input_payload.four_hour)
-    one_hour_setup = evaluate_long_setup(input_payload.one_hour)
+    # Slots keep storage names; roles resolve by snapshot timeframe against the
+    # active mode (D5). In 5m mode the context 1h lives in the one_hour slot.
+    mode = settings.trading_mode
+    context_snapshot, setup_snapshot = resolve_snapshot_roles(
+        input_payload.four_hour, input_payload.one_hour, mode
+    )
+    context_checks = evaluate_long_context(
+        context_snapshot, expected_timeframe=mode.context_timeframe
+    )
+    setup_checks = evaluate_long_setup(
+        setup_snapshot, expected_timeframe=mode.setup_timeframe
+    )
     strategy_checks_passed = [
-        *four_hour_context.conditions_passed,
-        *one_hour_setup.conditions_passed,
+        *context_checks.conditions_passed,
+        *setup_checks.conditions_passed,
     ]
     strategy_checks_blocked = [
-        *four_hour_context.conditions_failed,
-        *one_hour_setup.conditions_failed,
+        *context_checks.conditions_failed,
+        *setup_checks.conditions_failed,
     ]
 
     candidate_signal: Signal | SignalRejection | None = None
@@ -257,20 +268,20 @@ def evaluate_strategy_signal_preview(
         "position_size": None,
     }
     explanation_price_basis = {
-        "entry_source": "1h.close",
-        "entry_value": _decimal_text(input_payload.one_hour.close, places="0.00000001"),
+        "entry_source": f"{setup_snapshot.timeframe}.close",
+        "entry_value": _decimal_text(setup_snapshot.close, places="0.00000001"),
         "limit_rounding": "round_down_to_2_decimals",
         "stop_method": "swing_atr",
         "stop_buffer": _decimal_text(settings.stop_loss.atr_buffer, places="0.00"),
     }
 
-    if four_hour_context.passed and one_hour_setup.passed:
+    if context_checks.passed and setup_checks.passed:
         stop = calculate_swing_atr_stop(
-            input_payload.one_hour,
+            setup_snapshot,
             atr_buffer=settings.stop_loss.atr_buffer,
         )
         decision = evaluate_long_entry(
-            input_payload.one_hour,
+            setup_snapshot,
             stop=stop,
             minimum_risk_reward=settings.risk.minimum_risk_reward,
         )
@@ -381,8 +392,8 @@ def evaluate_strategy_signal_preview(
         "one_hour": _snapshot_to_dict(input_payload.one_hour),
     }
     strategy_payload: dict[str, object] = {
-        "context_ready": four_hour_context.passed,
-        "setup_ready": one_hour_setup.passed,
+        "context_ready": context_checks.passed,
+        "setup_ready": setup_checks.passed,
         "passed_checks": strategy_checks_passed,
         "blocked_checks": strategy_checks_blocked,
         "candidate_signal": candidate_payload,

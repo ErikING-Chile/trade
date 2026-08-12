@@ -2633,6 +2633,8 @@ async def test_strategy_signal_preview_creates_confirmable_proposal_and_reuses_s
         operator_token=STRONG_OPERATOR_TOKEN,
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        # Regression baseline: 1h setup / 4h context (TFS-09).
+        trading={"setup_timeframe": "1h"},
         read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
         snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
         operator_approvals_file=str(tmp_path / "approvals.json"),

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from conftest import (
     FAKE_KLINES_BASE_OPEN_MS,
@@ -263,6 +265,164 @@ async def test_cycle_skips_without_a_new_closed_1h_candle(tmp_path: Path) -> Non
     assert latest.status is AutopilotAttemptStatus.CYCLE_SKIPPED
     assert "no new closed 1h candle" in latest.reason
     assert repos["state_repo"].get_state().last_candle_close_time == _last_candle_close_time()
+
+
+# --- Timeframe selector: TFS-06 cadence (T11/T12, D10) ---
+
+
+def _four_hour_mode_settings() -> Settings:
+    return Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "4h"},
+        market_data_runtime={
+            "enabled": True,
+            "minimum_interval_seconds": 1.0,
+            "timeout_seconds": 1.0,
+        },
+        authenticated_read_only_runtime={
+            "enabled": True,
+            "minimum_interval_seconds": 1.0,
+            "timeout_seconds": 1.0,
+        },
+        autopilot={"enabled": True},
+    )
+
+
+def _five_minute_mode_settings() -> Settings:
+    return Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "5m"},
+        market_data_runtime={
+            "enabled": True,
+            "minimum_interval_seconds": 1.0,
+            "timeout_seconds": 1.0,
+        },
+        authenticated_read_only_runtime={
+            "enabled": True,
+            "minimum_interval_seconds": 1.0,
+            "timeout_seconds": 1.0,
+        },
+        autopilot={"enabled": True},
+    )
+
+
+class RoleAwareKlinesTransport:
+    """Offline fake that serves the 4h setup op and the 1d context op from
+    fixed windows, so the 1d close is always NEWER than the 4h close."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def __call__(self, url: str, timeout_seconds: float) -> httpx.Response:
+        del timeout_seconds
+        self.calls.append(url)
+        if "interval=1d" in url:
+            payload = make_klines_payload(interval_seconds=86400)
+        else:
+            payload = make_klines_payload(interval_seconds=14400)
+        return httpx.Response(200, json=payload)
+
+
+class AdvancingFiveMinuteKlinesTransport:
+    """Offline fake that returns a NEW closed 5m candle on every call, so
+    every autopilot cycle in 5m mode observes a fresh setup close (12/h)."""
+
+    def __init__(self, *, count: int = 300) -> None:
+        self.count = count
+        self.calls: list[str] = []
+
+    async def __call__(self, url: str, timeout_seconds: float) -> httpx.Response:
+        del timeout_seconds
+        self.calls.append(url)
+        call_index = len(self.calls)
+        anchor_ms = int(time.time() * 1000)
+        base_open_ms = anchor_ms - ((self.count + 4) * 300 * 1000)
+        base_open_ms += call_index * 300 * 1000
+        return httpx.Response(
+            200,
+            json=make_klines_payload(
+                count=self.count, interval_seconds=300, base_open_ms=base_open_ms
+            ),
+        )
+
+
+async def test_cycle_skip_label_uses_setup_timeframe_in_4h_mode(tmp_path: Path) -> None:
+    """TFS-06: the cadence label names the active setup TF ("no new closed 4h
+    candle") in 4h mode."""
+    runtime, repos = _started_runtime(
+        tmp_path, settings=_four_hour_mode_settings(), klines_transport=FakeKlinesTransport()
+    )
+    repos["state_repo"].save(
+        AutopilotState(
+            run_id=runtime.get_state().run_id,
+            status=AutopilotRunStatus.RUNNING,
+            last_candle_close_time=_last_candle_close_time(),
+        )
+    )
+
+    result = await runtime.run_cycle(now=_now_after_last_candle())
+
+    assert result.status is AutopilotAttemptStatus.CYCLE_SKIPPED
+    latest = repos["audits"].latest_record()
+    assert latest is not None
+    assert latest.status is AutopilotAttemptStatus.CYCLE_SKIPPED
+    assert "no new closed 4h candle" in latest.reason
+
+
+async def test_1d_context_close_never_gates_in_4h_mode(tmp_path: Path) -> None:
+    """TFS-06: the cycle gate watches the SETUP (4h) close only; a much newer
+    1d context close must not trigger an evaluation."""
+    transport = RoleAwareKlinesTransport()
+    runtime, repos = _started_runtime(
+        tmp_path, settings=_four_hour_mode_settings(), klines_transport=transport
+    )
+    # Boundary after the last closed daily candle (base + 301 * 86400s).
+    now = datetime.fromtimestamp(
+        (FAKE_KLINES_BASE_OPEN_MS + 301 * 86400 * 1000) / 1000, tz=UTC
+    )
+
+    first = await runtime.run_cycle(now=now)
+    assert first.status is AutopilotAttemptStatus.CYCLE_COMPLETED
+
+    time.sleep(1.1)  # local market-data rate limiter keys off the real clock
+    second = await runtime.run_cycle(now=now)
+
+    assert second.status is AutopilotAttemptStatus.CYCLE_SKIPPED
+    latest = repos["audits"].latest_record()
+    assert latest is not None
+    assert latest.status is AutopilotAttemptStatus.CYCLE_SKIPPED
+    assert "no new closed 4h candle" in latest.reason
+
+
+async def test_5m_mode_evaluates_twelve_times_per_hour(tmp_path: Path) -> None:
+    """TFS-06: with a 5m setup the cadence is 5m-granular; twelve consecutive
+    cycles over one hour of candle time each see a new closed 5m candle and
+    none of them skips."""
+    runtime, repos = _started_runtime(
+        tmp_path,
+        settings=_five_minute_mode_settings(),
+        klines_transport=AdvancingFiveMinuteKlinesTransport(),
+        evaluate=_evaluate_fn(state="no_signal"),
+    )
+
+    evaluated = 0
+    for _ in range(12):
+        time.sleep(1.1)  # local market-data rate limiter keys off the real clock
+        result = await runtime.run_cycle(now=datetime.now(UTC))
+        assert result.status is not AutopilotAttemptStatus.CYCLE_SKIPPED
+        evaluated += 1
+
+    assert evaluated == 12
+    setup_fetches = [
+        call
+        for call in repos["klines_transport"].calls
+        if "interval=5m" in call
+    ]
+    assert len(setup_fetches) == 12
 
 
 async def test_cycle_completes_without_order_when_no_signal(tmp_path: Path) -> None:
