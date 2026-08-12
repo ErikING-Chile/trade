@@ -68,6 +68,8 @@ def _settings(**autopilot: object) -> Settings:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        # Regression baseline: 1h setup / 4h context (TFS-09).
+        trading={"setup_timeframe": "1h"},
         market_data_runtime={
             "enabled": True,
             "minimum_interval_seconds": 300.0,
@@ -750,9 +752,14 @@ def test_autopilot_settings_defaults_and_validation() -> None:
     assert defaults.max_consecutive_losses == 3
     assert defaults.max_placement_failures == 3
     assert defaults.poll_interval_seconds == 60.0
-    assert defaults.candle_interval == "1h"
+    assert defaults.candle_interval == "5m"
+    # D3: an explicit legacy candle_interval derives the mode instead of failing.
+    derived = Settings(
+        execution_mode="testnet", autopilot={"candle_interval": "4h"}
+    ).trading_mode
+    assert derived.setup_timeframe == "4h"
     with pytest.raises(ValidationError):
-        Settings(execution_mode="testnet", autopilot={"candle_interval": "4h"})
+        Settings(execution_mode="testnet", autopilot={"candle_interval": "15m"})
     with pytest.raises(ValidationError):
         Settings(execution_mode="testnet", autopilot={"max_consecutive_losses": 0})
     with pytest.raises(ValidationError):

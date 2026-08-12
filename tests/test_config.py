@@ -366,7 +366,7 @@ def test_autopilot_cadence_anchors_are_configurable() -> None:
 def test_autopilot_cadence_anchor_safe_defaults() -> None:
     settings = Settings(execution_mode="testnet", autopilot={"enabled": True})
 
-    assert settings.autopilot.candle_interval == "1h"
+    assert settings.autopilot.candle_interval == "5m"
     assert settings.autopilot.poll_interval_seconds == 60.0
     assert settings.autopilot.timeout_seconds == 2.0
     assert settings.autopilot.minimum_interval_seconds == 120.0
@@ -405,3 +405,154 @@ def test_snapshot_builder_warmup_floor_is_testnet_viable() -> None:
 
     with pytest.raises(ValidationError):
         Settings(snapshot_builder={"warmup_closed_candles": 10})
+
+
+# --- Timeframe selector: TFS-01/02/03 (T3/T4, D2/D3/D8) ---
+
+
+def test_default_boot_is_5m_setup_with_1h_context() -> None:
+    settings = Settings()
+
+    mode = settings.trading_mode
+    assert mode.setup_timeframe == "5m"
+    assert mode.context_timeframe == "1h"
+    assert settings.autopilot.candle_interval == "5m"
+    assert settings.market_data_runtime.available_operations == ("klines_5m", "klines_1h")
+
+
+def test_explicit_setup_timeframe_derives_context_and_candle_interval() -> None:
+    settings = Settings(trading={"setup_timeframe": "4h"})
+
+    assert settings.trading_mode.setup_timeframe == "4h"
+    assert settings.trading_mode.context_timeframe == "1d"
+    assert settings.autopilot.candle_interval == "4h"
+    assert settings.market_data_runtime.available_operations == ("klines_4h", "klines_1d")
+
+
+def test_legacy_candle_interval_derives_mode_when_setup_timeframe_unset() -> None:
+    settings = Settings(autopilot={"candle_interval": "1h"})
+
+    assert settings.trading_mode.setup_timeframe == "1h"
+    assert settings.trading_mode.context_timeframe == "4h"
+    assert settings.autopilot.candle_interval == "1h"
+
+
+def test_conflicting_setup_timeframe_and_candle_interval_are_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            trading={"setup_timeframe": "5m"},
+            autopilot={"candle_interval": "1h"},
+        )
+
+
+def test_matching_explicit_setup_timeframe_and_candle_interval_are_accepted() -> None:
+    settings = Settings(
+        trading={"setup_timeframe": "5m"},
+        autopilot={"candle_interval": "5m"},
+    )
+
+    assert settings.trading_mode.setup_timeframe == "5m"
+
+
+def test_market_data_allowlist_accepts_the_active_mode_pair() -> None:
+    settings = Settings(
+        trading={"setup_timeframe": "1h"},
+        market_data_runtime={"available_operations": ("klines_1h", "klines_4h")},
+    )
+
+    assert settings.market_data_runtime.available_operations == ("klines_1h", "klines_4h")
+
+
+def test_market_data_allowlist_rejects_out_of_mode_operations() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            trading={"setup_timeframe": "1h"},
+            market_data_runtime={"available_operations": ("klines_5m", "klines_1h")},
+        )
+
+
+def test_unsupported_setup_timeframe_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(trading={"setup_timeframe": "15m"})
+
+
+def test_setup_timeframe_env_override_changes_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRADING__SETUP_TIMEFRAME", "4h")
+
+    settings = Settings()
+
+    assert settings.trading_mode.setup_timeframe == "4h"
+    assert settings.trading_mode.context_timeframe == "1d"
+
+
+def test_legacy_candle_interval_env_derives_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTOPILOT__CANDLE_INTERVAL", "1h")
+
+    settings = Settings()
+
+    assert settings.trading_mode.setup_timeframe == "1h"
+    assert settings.trading_mode.context_timeframe == "4h"
+
+
+def test_context_floor_env_overrides_are_optional_and_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_BUILDER__CONTEXT_WARMUP_CLOSED_CANDLES", "100")
+    monkeypatch.setenv("MARKET_DATA_RUNTIME__CONTEXT_MINIMUM_KLINES", "80")
+
+    settings = Settings()
+
+    assert settings.snapshot_builder.context_warmup_closed_candles == 100
+    assert settings.market_data_runtime.context_minimum_klines == 80
+
+    with pytest.raises(ValidationError):
+        Settings(snapshot_builder={"context_warmup_closed_candles": 10})
+
+    with pytest.raises(ValidationError):
+        Settings(market_data_runtime={"context_minimum_klines": 10})
+
+
+def test_setup_slot_keeps_its_existing_env_floor_override() -> None:
+    settings = Settings(
+        snapshot_builder={"warmup_closed_candles": 100},
+        market_data_runtime={"minimum_klines": 120},
+    )
+
+    mode = settings.trading_mode
+    assert settings.snapshot_builder.resolved_setup_warmup(mode) == 100
+    assert (
+        settings.market_data_runtime.resolved_minimum_klines(mode, operation="klines_5m")
+        == 120
+    )
+
+
+def test_mode_default_floors_apply_when_no_explicit_override() -> None:
+    settings = Settings()
+
+    mode = settings.trading_mode
+    assert settings.snapshot_builder.resolved_setup_warmup(mode) == 250
+    assert settings.snapshot_builder.resolved_context_warmup(mode) == 60
+    assert (
+        settings.market_data_runtime.resolved_minimum_klines(mode, operation="klines_5m")
+        == 250
+    )
+    assert (
+        settings.market_data_runtime.resolved_minimum_klines(mode, operation="klines_1h")
+        == 60
+    )
+
+
+def test_4h_mode_floors_degrade_instead_of_rejecting() -> None:
+    settings = Settings(trading={"setup_timeframe": "4h"})
+
+    mode = settings.trading_mode
+    assert settings.snapshot_builder.resolved_setup_warmup(mode) == 30
+    assert settings.snapshot_builder.resolved_context_warmup(mode) is None
+    assert (
+        settings.market_data_runtime.resolved_minimum_klines(mode, operation="klines_1d")
+        is None
+    )

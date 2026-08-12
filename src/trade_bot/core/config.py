@@ -5,11 +5,14 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from trade_bot.core.timeframes import TRADING_TIMEFRAME_MODES, TimeframeMode
 
 ExecutionMode = Literal["backtest", "paper", "testnet"]
 MovingAverageType = Literal["SMA", "EMA"]
+SetupTimeframe = Literal["4h", "1h", "5m"]
 BINANCE_SPOT_TESTNET_BASE_URL = "https://testnet.binance.vision"
 
 
@@ -408,25 +411,19 @@ class ManualTestnetOrderRuntimeSettings(BaseModel):
         return value
 
 
+class TradingSettings(BaseModel):
+    setup_timeframe: SetupTimeframe = "5m"
+
+
 class MarketDataRuntimeSettings(BaseModel):
     enabled: bool = False
-    available_operations: tuple[str, ...] = ("klines_4h", "klines_1h")
+    available_operations: tuple[str, ...] | None = None
     symbol: str = "BTCUSDT"
     kline_limit: int = 300
     minimum_klines: int = 250
+    context_minimum_klines: int | None = None
     timeout_seconds: float = 2.0
     minimum_interval_seconds: float = 60.0
-
-    @field_validator("available_operations")
-    @classmethod
-    def validate_available_operations(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if tuple(value) != ("klines_4h", "klines_1h"):
-            msg = (
-                "market data runtime available_operations is fixed to klines_4h and "
-                "klines_1h in Phase 43"
-            )
-            raise ValueError(msg)
-        return value
 
     @field_validator("symbol")
     @classmethod
@@ -452,6 +449,32 @@ class MarketDataRuntimeSettings(BaseModel):
             raise ValueError(msg)
         return value
 
+    @field_validator("context_minimum_klines")
+    @classmethod
+    def validate_context_minimum_klines(cls, value: int | None) -> int | None:
+        if value is not None and not 20 <= value <= 1000:
+            msg = (
+                "market data runtime context_minimum_klines must be at least 20 and at most "
+                "1000 when set"
+            )
+            raise ValueError(msg)
+        return value
+
+    def resolved_minimum_klines(self, mode: TimeframeMode, *, operation: str) -> int | None:
+        """Per-slot fetch floor (D8): mode default unless explicitly overridden.
+
+        The context slot floor is ``None`` in 4h mode, which disables the
+        minimum-klines reject so a young 1d testnet feed degrades instead of
+        failing closed.
+        """
+        if operation == mode.context_operation:
+            if self.context_minimum_klines is not None:
+                return self.context_minimum_klines
+            return mode.context_minimum_klines
+        if "minimum_klines" in self.model_fields_set:
+            return self.minimum_klines
+        return mode.setup_warmup_floor
+
     @field_validator("timeout_seconds")
     @classmethod
     def validate_timeout_seconds(cls, value: float) -> float:
@@ -473,6 +496,7 @@ class MarketDataRuntimeSettings(BaseModel):
 
 class SnapshotBuilderSettings(BaseModel):
     warmup_closed_candles: int = 250
+    context_warmup_closed_candles: int | None = None
 
     @field_validator("warmup_closed_candles")
     @classmethod
@@ -486,6 +510,32 @@ class SnapshotBuilderSettings(BaseModel):
             raise ValueError(msg)
         return value
 
+    @field_validator("context_warmup_closed_candles")
+    @classmethod
+    def validate_context_warmup_closed_candles(cls, value: int | None) -> int | None:
+        if value is not None and not 20 <= value <= 1000:
+            msg = (
+                "snapshot builder context_warmup_closed_candles must be at least 20 and at most "
+                "1000 when set"
+            )
+            raise ValueError(msg)
+        return value
+
+    def resolved_setup_warmup(self, mode: TimeframeMode) -> int:
+        """Setup-slot warmup floor (D8): explicit override wins, else mode default."""
+        if "warmup_closed_candles" in self.model_fields_set:
+            return self.warmup_closed_candles
+        return mode.setup_warmup_floor or self.warmup_closed_candles
+
+    def resolved_context_warmup(self, mode: TimeframeMode) -> int | None:
+        """Context-slot warmup floor (D8): explicit override wins, else mode default.
+
+        ``None`` in 4h mode signals graceful degradation instead of SB-2 rejection.
+        """
+        if self.context_warmup_closed_candles is not None:
+            return self.context_warmup_closed_candles
+        return mode.context_warmup_floor
+
 
 class AutopilotSettings(BaseModel):
     enabled: bool = False
@@ -493,7 +543,7 @@ class AutopilotSettings(BaseModel):
         "autopilot_order_place",
         "autopilot_order_sell",
     )
-    candle_interval: Literal["1h"] = "1h"
+    candle_interval: SetupTimeframe = "5m"
     poll_interval_seconds: float = 60.0
     timeout_seconds: float = 2.0
     minimum_interval_seconds: float = 120.0
@@ -611,6 +661,9 @@ class Settings(BaseSettings):
         default_factory=SnapshotBuilderSettings
     )
     autopilot: AutopilotSettings = Field(default_factory=AutopilotSettings)
+    trading: TradingSettings = Field(default_factory=TradingSettings)
+
+    _derived_setup_timeframe: SetupTimeframe = PrivateAttr(default="5m")
 
     @field_validator("operator_token")
     @classmethod
@@ -636,6 +689,57 @@ class Settings(BaseSettings):
             msg = "production app_env requires a strong operator_token"
             raise ValueError(msg)
         return self
+
+    @model_validator(mode="after")
+    def validate_trading_mode_consistency(self) -> Settings:
+        """Resolve the active mode (D3) and enforce mode/interval/allowlist consistency.
+
+        D3: an explicitly set legacy ``candle_interval`` derives the mode when
+        ``setup_timeframe`` is unset; when both are explicitly set they must
+        agree. D4: an explicit market-data allowlist must equal the active mode
+        pair; otherwise the pair is mode-derived.
+        """
+        candle_explicit = "candle_interval" in self.autopilot.model_fields_set
+        setup_explicit = "setup_timeframe" in self.trading.model_fields_set
+        if not setup_explicit and candle_explicit:
+            derived: SetupTimeframe = self.autopilot.candle_interval
+        else:
+            derived = self.trading.setup_timeframe
+            if candle_explicit and self.autopilot.candle_interval != derived:
+                msg = (
+                    "autopilot.candle_interval must equal trading.setup_timeframe when "
+                    "both are set explicitly"
+                )
+                raise ValueError(msg)
+        self._derived_setup_timeframe = derived
+        mode = TRADING_TIMEFRAME_MODES[derived]
+        if "candle_interval" not in self.autopilot.model_fields_set:
+            self.autopilot = self.autopilot.model_copy(
+                update={"candle_interval": derived}
+            )
+        allowlist_explicit = (
+            "available_operations" in self.market_data_runtime.model_fields_set
+        )
+        if not allowlist_explicit:
+            self.market_data_runtime = self.market_data_runtime.model_copy(
+                update={
+                    "available_operations": (mode.setup_operation, mode.context_operation)
+                }
+            )
+        elif tuple(self.market_data_runtime.available_operations or ()) != (
+            mode.setup_operation,
+            mode.context_operation,
+        ):
+            msg = (
+                "market data runtime available_operations must equal the active mode "
+                f"pair {mode.setup_operation!r}/{mode.context_operation!r}"
+            )
+            raise ValueError(msg)
+        return self
+
+    @property
+    def trading_mode(self) -> TimeframeMode:
+        return TRADING_TIMEFRAME_MODES[self._derived_setup_timeframe]
 
 
 def _is_strong_operator_token(value: str) -> bool:

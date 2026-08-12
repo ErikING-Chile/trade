@@ -34,6 +34,8 @@ def _settings(**market_data_runtime: object) -> Settings:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        # Regression baseline: 1h setup / 4h context (TFS-09).
+        trading={"setup_timeframe": "1h"},
         market_data_runtime=runtime,
     )
 
@@ -129,6 +131,7 @@ async def test_fetch_klines_requires_testnet_execution_mode(tmp_path: Path) -> N
         execution_mode="paper",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        trading={"setup_timeframe": "1h"},
         market_data_runtime={"enabled": True},
     )
 
@@ -447,7 +450,8 @@ def test_market_data_runtime_settings_fix_operations_and_bounds() -> None:
 
     defaults = Settings(execution_mode="testnet").market_data_runtime
     assert defaults.enabled is False
-    assert defaults.available_operations == ("klines_4h", "klines_1h")
+    # D4: default allowlist is the active-mode pair (5m default -> 5m/1h ops).
+    assert defaults.available_operations == ("klines_5m", "klines_1h")
     assert defaults.symbol == "BTCUSDT"
     assert defaults.minimum_klines == 250
     assert defaults.kline_limit == 300
