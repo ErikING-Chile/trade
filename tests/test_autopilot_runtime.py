@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 from conftest import (
+    BASELINE_SETUP_TIMEFRAME,
     FAKE_KLINES_BASE_OPEN_MS,
     FAKE_SERVER_TIME_EPOCH_MS,
     FakeAccountTransport,
@@ -263,7 +264,7 @@ async def test_cycle_skips_without_a_new_closed_1h_candle(tmp_path: Path) -> Non
     latest = repos["audits"].latest_record()
     assert latest is not None
     assert latest.status is AutopilotAttemptStatus.CYCLE_SKIPPED
-    assert "no new closed 1h candle" in latest.reason
+    assert f"no new closed {BASELINE_SETUP_TIMEFRAME} candle" in latest.reason
     assert repos["state_repo"].get_state().last_candle_close_time == _last_candle_close_time()
 
 

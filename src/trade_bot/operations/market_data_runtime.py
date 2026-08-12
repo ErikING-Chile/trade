@@ -685,7 +685,8 @@ def _blocked_reason(
 ) -> str | None:
     if settings.market_data_runtime.enabled is False:
         return "Market data runtime enablement is disabled"
-    if operation not in settings.market_data_runtime.available_operations:
+    available_operations = settings.market_data_runtime.available_operations or ()
+    if operation not in available_operations:
         return f"Market data {operation} is not in the approved Phase 43 allowlist"
     if settings.execution_mode != "testnet":
         return f"Market data {operation} requires EXECUTION_MODE=testnet"

@@ -146,8 +146,23 @@ def build_visualizer_payload(
         "strategy_signal_runtime",
         "latest_evaluation",
     )
+    trading_mode = _mapping_at(status_payload, "trading_mode")
     summary = {
         "mode": _string_or_default(status_payload.get("mode"), "unknown"),
+        "trading_setup_timeframe": (
+            "unknown" if trading_mode is None else _string_or_default(
+                trading_mode.get("setup_timeframe"), "unknown"
+            )
+        ),
+        "trading_context_timeframe": (
+            "unknown" if trading_mode is None else _string_or_default(
+                trading_mode.get("context_timeframe"), "unknown"
+            )
+        ),
+        "trading_mode_warning": _trading_mode_warning(
+            trading_mode,
+            audit_payload,
+        ),
         "paused": _bool_at(status_payload, "operational_pause", "state", "paused"),
         "pre_testnet_ready": _bool_at(
             status_payload,
@@ -1100,3 +1115,33 @@ def _mapping_at(payload: Mapping[str, object], *path: str) -> Mapping[str, objec
             return None
         value = value.get(key)
     return value if isinstance(value, Mapping) else None
+
+
+def _trading_mode_warning(
+    trading_mode: Mapping[str, object] | None,
+    audit_payload: Mapping[str, object],
+) -> str:
+    if trading_mode is None:
+        return ""
+    if _string_or_default(trading_mode.get("context_timeframe"), "") != "1d":
+        return ""
+    entries = audit_payload.get("entries")
+    if not isinstance(entries, list):
+        return ""
+    for entry in reversed(entries):
+        if not isinstance(entry, Mapping):
+            continue
+        if _string_or_default(entry.get("entry_type"), "") != "snapshot_builder_audit":
+            continue
+        details = entry.get("details")
+        if not isinstance(details, Mapping):
+            continue
+        shortfall = details.get("field_shortfall_engines")
+        if not isinstance(shortfall, list) or not shortfall:
+            return ""
+        engines = ", ".join(str(engine) for engine in shortfall)
+        return (
+            "1d context shortfall: field indicator engines "
+            f"({engines}) fell back to safe defaults on the latest snapshot build."
+        )
+    return ""

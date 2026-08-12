@@ -516,3 +516,103 @@ async def test_visualizer_state_endpoint_renders_running_autopilot(tmp_path: Pat
     assert payload["visual"]["state"] == "autopilot_scanning"
     assert payload["visual"]["room"] == "Relay Garden"
     assert payload["summary"]["mode"] == "backtest"
+
+
+# --- Slice T13: trading-mode labels and 1d context shortfall warning ---
+
+
+def test_visualizer_summary_exposes_trading_mode_labels() -> None:
+    payload = build_visualizer_payload(
+        bot_identifier="pixel-bot",
+        status_payload={
+            "trading_mode": {
+                "setup_timeframe": "5m",
+                "context_timeframe": "1h",
+            }
+        },
+        audit_payload={"entries": []},
+    )
+
+    summary = cast("dict[str, object]", payload["summary"])
+    assert summary["trading_setup_timeframe"] == "5m"
+    assert summary["trading_context_timeframe"] == "1h"
+    assert summary["trading_mode_warning"] == ""
+
+
+def test_visualizer_summary_warns_on_1d_context_shortfall() -> None:
+    payload = build_visualizer_payload(
+        bot_identifier="pixel-bot",
+        status_payload={
+            "trading_mode": {
+                "setup_timeframe": "4h",
+                "context_timeframe": "1d",
+            }
+        },
+        audit_payload={
+            "entries": [
+                {
+                    "entry_type": "snapshot_builder_audit",
+                    "entry_id": "audit-1d-shortfall",
+                    "action": "completed",
+                    "created_at": "2026-08-02T10:00:00+00:00",
+                    "details": {
+                        "audit_id": "audit-1d-shortfall",
+                        "status": "completed",
+                        "field_shortfall_engines": ["atr"],
+                        "timeframe_counts": {"1d": 12},
+                    },
+                }
+            ]
+        },
+    )
+
+    summary = cast("dict[str, object]", payload["summary"])
+    assert summary["trading_setup_timeframe"] == "4h"
+    assert summary["trading_context_timeframe"] == "1d"
+    warning = cast(str, summary["trading_mode_warning"])
+    assert "1d" in warning
+    assert "atr" in warning
+
+
+def test_visualizer_summary_no_warning_without_1d_shortfall() -> None:
+    payload = build_visualizer_payload(
+        bot_identifier="pixel-bot",
+        status_payload={
+            "trading_mode": {
+                "setup_timeframe": "4h",
+                "context_timeframe": "1d",
+            }
+        },
+        audit_payload={
+            "entries": [
+                {
+                    "entry_type": "snapshot_builder_audit",
+                    "entry_id": "audit-healthy",
+                    "action": "completed",
+                    "created_at": "2026-08-02T10:00:00+00:00",
+                    "details": {
+                        "audit_id": "audit-healthy",
+                        "status": "completed",
+                        "field_shortfall_engines": [],
+                        "timeframe_counts": {"1d": 500},
+                    },
+                }
+            ]
+        },
+    )
+
+    summary = cast("dict[str, object]", payload["summary"])
+    assert summary["trading_mode_warning"] == ""
+
+
+def test_visualizer_summary_unknown_trading_mode_when_absent() -> None:
+    payload = build_visualizer_payload(
+        bot_identifier="pixel-bot",
+        status_payload={},
+        audit_payload={"entries": []},
+    )
+
+    summary = cast("dict[str, object]", payload["summary"])
+    assert summary["trading_setup_timeframe"] == "unknown"
+    assert summary["trading_context_timeframe"] == "unknown"
+    assert summary["trading_mode_warning"] == ""

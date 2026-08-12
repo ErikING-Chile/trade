@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+from conftest import BASELINE_CONTEXT_TIMEFRAME, BASELINE_SETUP_TIMEFRAME
 
 from trade_bot.execution.state_machine import (
     ExecutionEvent,
@@ -42,7 +43,7 @@ def d(value: str) -> Decimal:
 
 def snapshot(**overrides: object) -> TimeframeSnapshot:
     values: dict[str, object] = {
-        "timeframe": "1h",
+        "timeframe": BASELINE_SETUP_TIMEFRAME,
         "current_index": 100,
         "close": d("100"),
         "high": d("102"),
@@ -69,10 +70,10 @@ def snapshot(**overrides: object) -> TimeframeSnapshot:
 
 
 def test_4h_context_passes_and_fails_explicit_conditions() -> None:
-    passed = evaluate_long_context(snapshot(timeframe="4h"))
+    passed = evaluate_long_context(snapshot(timeframe=BASELINE_CONTEXT_TIMEFRAME))
     failed = evaluate_long_context(
         snapshot(
-            timeframe="4h",
+            timeframe=BASELINE_CONTEXT_TIMEFRAME,
             closed=False,
             trend=TrendClassification.BEARISH,
             close=d("80"),
@@ -81,18 +82,18 @@ def test_4h_context_passes_and_fails_explicit_conditions() -> None:
     )
 
     assert passed.passed is True
-    assert "4h candle is closed" in passed.conditions_passed
+    assert f"{BASELINE_CONTEXT_TIMEFRAME} candle is closed" in passed.conditions_passed
     assert failed.passed is False
-    assert "snapshot timeframe is 4h" in passed.conditions_passed
-    assert "4h candle is closed" in failed.conditions_failed
-    assert "4h Wyckoff does not block longs" in failed.conditions_failed
+    assert f"snapshot timeframe is {BASELINE_CONTEXT_TIMEFRAME}" in passed.conditions_passed
+    assert f"{BASELINE_CONTEXT_TIMEFRAME} candle is closed" in failed.conditions_failed
+    assert f"{BASELINE_CONTEXT_TIMEFRAME} Wyckoff does not block longs" in failed.conditions_failed
 
 
 def test_4h_context_rejects_wrong_timeframe_in_audit() -> None:
-    audit = evaluate_long_context(snapshot(timeframe="1h"))
+    audit = evaluate_long_context(snapshot(timeframe=BASELINE_SETUP_TIMEFRAME))
 
     assert audit.passed is False
-    assert "snapshot timeframe is 4h" in audit.conditions_failed
+    assert f"snapshot timeframe is {BASELINE_CONTEXT_TIMEFRAME}" in audit.conditions_failed
 
 
 def test_1h_setup_passes_and_fails_explicit_conditions() -> None:
@@ -102,18 +103,21 @@ def test_1h_setup_passes_and_fails_explicit_conditions() -> None:
     )
 
     assert passed.passed is True
-    assert "1h momentum is improving" in passed.conditions_passed
+    assert f"{BASELINE_SETUP_TIMEFRAME} momentum is improving" in passed.conditions_passed
     assert failed.passed is False
-    assert "snapshot timeframe is 1h" in passed.conditions_passed
-    assert "1h close is above slow EMA" in failed.conditions_failed
-    assert "1h directional force supports long setup" in failed.conditions_failed
+    assert f"snapshot timeframe is {BASELINE_SETUP_TIMEFRAME}" in passed.conditions_passed
+    assert f"{BASELINE_SETUP_TIMEFRAME} close is above slow EMA" in failed.conditions_failed
+    assert (
+        f"{BASELINE_SETUP_TIMEFRAME} directional force supports long setup"
+        in failed.conditions_failed
+    )
 
 
 def test_1h_setup_rejects_wrong_timeframe_in_audit() -> None:
-    audit = evaluate_long_setup(snapshot(timeframe="4h"))
+    audit = evaluate_long_setup(snapshot(timeframe=BASELINE_CONTEXT_TIMEFRAME))
 
     assert audit.passed is False
-    assert "snapshot timeframe is 1h" in audit.conditions_failed
+    assert f"snapshot timeframe is {BASELINE_SETUP_TIMEFRAME}" in audit.conditions_failed
 
 
 # --- Timeframe selector: TFS-05 (T9/T10, D7) ---

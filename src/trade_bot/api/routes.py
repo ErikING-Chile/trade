@@ -691,6 +691,10 @@ async def get_operator_status(
     return {
         "status": "ok",
         "mode": settings.execution_mode,
+        "trading_mode": {
+            "setup_timeframe": settings.trading_mode.setup_timeframe,
+            "context_timeframe": settings.trading_mode.context_timeframe,
+        },
         "safety_gates": {
             "offline_import": _gate_to_dict(
                 evaluate_offline_import_gate(settings, input_path="local-candles.csv")
@@ -4888,6 +4892,9 @@ Digest matches exported artifact</textarea>
         if (!visualizerResponse.ok || !statusResponse.ok) {
           throw new Error("Unable to load lifecycle telemetry");
         }
+        if (statusPayload.trading_mode) {
+          currentTradingMode = statusPayload.trading_mode;
+        }
         renderManualOrderLifecycle(payload);
         document.getElementById("strategy-signal-state").textContent = stringifyPayload(
           statusPayload.strategy_signal_runtime
@@ -4902,6 +4909,7 @@ Digest matches exported artifact</textarea>
     }
 
     let currentManualOrderProposal = null;
+    let currentTradingMode = { "setup_timeframe": "1h", "context_timeframe": "4h" };
 
     document.getElementById("create-artifact-review").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -5022,6 +5030,12 @@ Digest matches exported artifact</textarea>
         const form = event.currentTarget;
         try {
           setManualOrderActionStatus("Scanning and evaluating local strategy snapshot...");
+          const fourHourTimeframe = currentTradingMode.context_timeframe === "4h"
+            ? "4h"
+            : currentTradingMode.setup_timeframe;
+          const oneHourTimeframe = currentTradingMode.context_timeframe === "4h"
+            ? currentTradingMode.setup_timeframe
+            : currentTradingMode.context_timeframe;
           const payload = await requestProtectedJson(
             "/api/v1/operator/strategy/proposal-preview",
             "POST",
@@ -5038,7 +5052,7 @@ Digest matches exported artifact</textarea>
                   barsSinceLastLoss: null
                 },
                 fourHour: {
-                  timeframe: "4h",
+                  timeframe: fourHourTimeframe,
                   currentIndex: 400,
                   close: formValue(form, "fourHourClose"),
                   high: formValue(form, "fourHourHigh"),
@@ -5055,7 +5069,7 @@ Digest matches exported artifact</textarea>
                   closed: true
                 },
                 oneHour: {
-                  timeframe: "1h",
+                  timeframe: oneHourTimeframe,
                   currentIndex: 100,
                   close: formValue(form, "oneHourClose"),
                   high: formValue(form, "oneHourHigh"),

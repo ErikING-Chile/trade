@@ -13,6 +13,17 @@ FAKE_SERVER_TIME_EPOCH_MS = 1760000000000
 FAKE_KLINES_BASE_OPEN_MS = 1760000000000
 FAKE_KLINES_INTERVAL_SECONDS = 3600
 
+# TFS-09 regression baseline: the legacy pairing the codebase shipped with.
+# Mode-specific tests (5m/4h/1d) keep their own literals; baseline tests
+# reference these constants so a future default-mode change is a one-point edit.
+BASELINE_SETUP_TIMEFRAME = "1h"
+BASELINE_CONTEXT_TIMEFRAME = "4h"
+
+
+@pytest.fixture
+def baseline_timeframe_pair() -> tuple[str, str]:
+    return (BASELINE_SETUP_TIMEFRAME, BASELINE_CONTEXT_TIMEFRAME)
+
 
 @pytest.fixture(autouse=True)
 def stub_signed_request_server_time(monkeypatch: pytest.MonkeyPatch) -> None:

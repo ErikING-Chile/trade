@@ -253,6 +253,7 @@ Settings are loaded from environment variables and `.env`.
 | `BINANCE_API_KEY` | empty | Safe placeholder/non-live local value. Used on the wire only by the bounded Phase 36/37 authenticated `account_snapshot` request when that runtime path is explicitly enabled; never logged or returned in public output. |
 | `BINANCE_API_SECRET` | empty | Safe placeholder/non-live local value. Used only inside the narrow Phase 36/37 in-memory signing step for the authenticated `account_snapshot` request when that runtime path is explicitly enabled; never logged or returned in public output. |
 | `BINANCE_BASE_URL` | `https://testnet.binance.vision` | Exact bounded Phase 27 Binance spot testnet base URL. Custom path prefixes, query strings, fragments, ports, and alternate hosts are rejected. |
+| `TRADING__SETUP_TIMEFRAME` | `5m` | Strategy setup timeframe selector. Allowed values: `5m` (setup 5m / context 1h), `1h` (setup 1h / context 4h), `4h` (setup 4h / context 1d). The context timeframe is derived from the setup choice; the autopilot candle interval and the market-data runtime operation pair follow the active mode. |
 | `OPERATOR_TOKEN` | empty | Strong bearer token required for admin mutations. If empty, admin mutations are locked; production refuses to start without a strong token. |
 | `RUN_RECORDS_FILE` | `data/run_records.json` | Local JSON run-record repository used by safe operator run-history APIs. |
 | `OPERATOR_APPROVALS_FILE` | `data/operator_approvals.json` | Local JSON approval audit repository used by operator approval APIs. |
@@ -279,6 +280,8 @@ Phase 28 runtime connectivity controls use nested environment variables:
 | `MANUAL_TESTNET_ORDER_RUNTIME__RECV_WINDOW_MS` | `3000` | Fixed bounded recvWindow for the Phase 40 manual order lifecycle calls. |
 
 There is no `live` or `real` execution mode.
+
+The active timeframe mode is reported by `/api/v1/operator/status` under `trading_mode` (`setup_timeframe` / `context_timeframe`) and rendered by the visualizer summary (`trading_setup_timeframe`, `trading_context_timeframe`). When the context timeframe is `1d` and the latest snapshot build recorded a field-indicator shortfall, the visualizer surfaces a `trading_mode_warning` so the operator can see the degraded context clearly. Changing `TRADING__SETUP_TIMEFRAME` requires a restart; the runtime derives the operation pair and autopilot cadence from the active mode at startup.
 
 ## Development Progress
 

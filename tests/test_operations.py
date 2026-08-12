@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from conftest import BASELINE_CONTEXT_TIMEFRAME, BASELINE_SETUP_TIMEFRAME
 
 from trade_bot.core.config import Settings
 from trade_bot.exchange import validate_binance_spot_testnet_contract
@@ -5216,9 +5217,9 @@ def test_strategy_signal_preview_returns_no_signal_reasoning_without_proposal() 
             trading={"setup_timeframe": "1h"},
         ),
         input_payload=StrategySignalEvaluationInput(
-            four_hour=_strategy_snapshot("4h"),
+            four_hour=_strategy_snapshot(BASELINE_CONTEXT_TIMEFRAME),
             one_hour=_strategy_snapshot(
-                "1h",
+                BASELINE_SETUP_TIMEFRAME,
                 low=Decimal("102020.00"),
                 ema_fast=Decimal("102100.00"),
                 nearest_support=Decimal("101500.00"),
@@ -5235,7 +5236,7 @@ def test_strategy_signal_preview_returns_no_signal_reasoning_without_proposal() 
     assert evaluation.explanation["blocked_checks"]
     price_basis = cast(dict[str, object], evaluation.explanation["price_basis"])
     quantity_basis = cast(dict[str, object], evaluation.explanation["quantity_basis"])
-    assert price_basis["entry_source"] == "1h.close"
+    assert price_basis["entry_source"] == f"{BASELINE_SETUP_TIMEFRAME}.close"
     assert quantity_basis["preview_quantity"] is None
 
 
@@ -5252,6 +5253,115 @@ def test_strategy_signal_preview_requires_testnet_mode() -> None:
         )
     assert exc_info.value.reason_code.value == "testnet_only"
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("setup_timeframe", "four_hour_timeframe", "one_hour_timeframe"),
+    [
+        # SI-1 (testnet-only) holds per mode, exactly as before the change.
+        pytest.param("5m", "5m", "1h", id="5m_mode"),
+        pytest.param("1h", "4h", "1h", id="1h_mode"),
+        pytest.param("4h", "4h", "1d", id="4h_mode"),
+    ],
+)
+def test_strategy_signal_preview_testnet_only_gate_holds_per_mode(
+    setup_timeframe: str,
+    four_hour_timeframe: str,
+    one_hour_timeframe: str,
+) -> None:
+    with pytest.raises(StrategySignalPreviewError) as exc_info:
+        evaluate_strategy_signal_preview(
+            settings=Settings(
+                execution_mode="paper",
+                trading={"setup_timeframe": setup_timeframe},
+            ),
+            input_payload=StrategySignalEvaluationInput(
+                four_hour=_strategy_snapshot(four_hour_timeframe),
+                one_hour=_strategy_snapshot(one_hour_timeframe),
+            ),
+            snapshot_source="operator_provided_snapshot",
+            evaluated_at=datetime(2026, 8, 2, 0, 1, tzinfo=UTC),
+        )
+    assert exc_info.value.reason_code.value == "testnet_only"
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("setup_timeframe",),
+    [
+        # SI-2 caps hold per mode: over-cap quantity is rejected exactly as
+        # before the timeframe-selector change (5m boot included).
+        pytest.param("5m", id="5m_mode"),
+        pytest.param("1h", id="1h_mode"),
+        pytest.param("4h", id="4h_mode"),
+    ],
+)
+async def test_manual_testnet_order_rejects_over_cap_quantity_per_mode(
+    tmp_path: Path,
+    setup_timeframe: str,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+        trading={"setup_timeframe": setup_timeframe},
+    )
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await preview_manual_limit_buy_order(
+            settings,
+            request=ManualLimitBuyOrderRequest(
+                symbol="BTCUSDT",
+                side="BUY",
+                order_type="LIMIT",
+                quantity="0.02000000",
+                price="25000.00",
+                client_order_id="over-cap-canary",
+            ),
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "quantity exceeds the canary maximum" in str(exc_info.value)
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is ManualTestnetOrderAttemptStatus.BLOCKED
+
+
+@pytest.mark.parametrize(
+    ("setup_timeframe", "signal_timeframe"),
+    [
+        # SI-2 preview planner caps stay bounded per mode (5m boot included).
+        pytest.param("5m", "5m", id="5m_mode"),
+        pytest.param("1h", "1h", id="1h_mode"),
+        pytest.param("4h", "4h", id="4h_mode"),
+    ],
+)
+def test_manual_testnet_signal_preview_planner_stays_bounded_per_mode(
+    setup_timeframe: str,
+    signal_timeframe: str,
+) -> None:
+    request, metadata = plan_manual_limit_buy_signal_preview(
+        ManualLimitBuySignal(
+            signal_type="long_pullback",
+            entry="2000.00000000",
+            stop="1950.00000000",
+            target="2100.00000000",
+            timeframe=signal_timeframe,
+            client_order_id=f"bounded-canary-{setup_timeframe}",
+        ),
+        created_at=datetime(2026, 8, 1, 0, 0, tzinfo=UTC),
+    )
+
+    assert request.quantity == "0.01000000"
+    assert Decimal(request.quantity) <= Decimal("0.01000000")
+    assert metadata["max_notional"] == "25.00"
 
 
 def test_strategy_signal_preview_5m_mode_labels_entry_source_and_checks() -> None:
@@ -5287,7 +5397,7 @@ def test_strategy_signal_preview_creates_bounded_preview_metadata() -> None:
         ),
         input_payload=StrategySignalEvaluationInput(
             four_hour=_strategy_snapshot(
-                "4h",
+                BASELINE_CONTEXT_TIMEFRAME,
                 close=Decimal("102000.00"),
                 high=Decimal("102500.00"),
                 low=Decimal("100800.00"),
@@ -5299,7 +5409,7 @@ def test_strategy_signal_preview_creates_bounded_preview_metadata() -> None:
                 plus_di=Decimal("31.00"),
                 minus_di=Decimal("14.00"),
             ),
-            one_hour=_strategy_snapshot("1h"),
+            one_hour=_strategy_snapshot(BASELINE_SETUP_TIMEFRAME),
             equity=Decimal("900.00"),
         ),
         snapshot_source="operator_provided_snapshot",
@@ -5325,8 +5435,8 @@ def test_strategy_signal_repository_reuses_latest_operator_snapshot(tmp_path: Pa
     evaluation = evaluate_strategy_signal_preview(
         settings=Settings(execution_mode="testnet"),
         input_payload=StrategySignalEvaluationInput(
-            four_hour=_strategy_snapshot("4h"),
-            one_hour=_strategy_snapshot("1h"),
+            four_hour=_strategy_snapshot(BASELINE_CONTEXT_TIMEFRAME),
+            one_hour=_strategy_snapshot(BASELINE_SETUP_TIMEFRAME),
             equity=Decimal("900.00"),
         ),
         snapshot_source="operator_provided_snapshot",
@@ -5337,8 +5447,8 @@ def test_strategy_signal_repository_reuses_latest_operator_snapshot(tmp_path: Pa
     latest = latest_snapshot_input_from_repository(repository)
 
     assert latest is not None
-    assert latest.four_hour.timeframe == "4h"
-    assert latest.one_hour.timeframe == "1h"
+    assert latest.four_hour.timeframe == BASELINE_CONTEXT_TIMEFRAME
+    assert latest.one_hour.timeframe == BASELINE_SETUP_TIMEFRAME
 
 
 def test_manual_testnet_order_runtime_proves_no_other_order_actions_are_possible() -> None:

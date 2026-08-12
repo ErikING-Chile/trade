@@ -628,6 +628,101 @@ async def test_operator_status_is_read_only_phase_9_foundation(tmp_path: Path) -
     assert "strong_token" not in response.text
 
 
+# --- T13: trading_mode in the status payload and generalized workbench JS ---
+
+
+async def test_operator_status_exposes_trading_mode_default_boot(tmp_path: Path) -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        run_records_file=str(tmp_path / "runs.json"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/operator/status")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["trading_mode"] == {
+        "setup_timeframe": "5m",
+        "context_timeframe": "1h",
+    }
+
+
+async def test_operator_status_exposes_trading_mode_explicit_1h(tmp_path: Path) -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        run_records_file=str(tmp_path / "runs.json"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        trading={"setup_timeframe": "1h"},
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/operator/status")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["trading_mode"] == {
+        "setup_timeframe": "1h",
+        "context_timeframe": "4h",
+    }
+
+
+async def test_workbench_manual_order_form_uses_derived_timeframe_placeholders(
+    tmp_path: Path,
+) -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        run_records_file=str(tmp_path / "runs.json"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/operator")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "useStoredSnapshot" in html
+    assert 'timeframe: "4h",' not in html
+    assert 'timeframe: "1h",' not in html
+    assert "fourHourTimeframe" in html
+    assert "oneHourTimeframe" in html
+
+
+async def test_visualizer_state_payload_has_trading_mode_labels(tmp_path: Path) -> None:
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        run_records_file=str(tmp_path / "runs.json"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/operator/visualizer-state")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["summary"]["trading_setup_timeframe"] == "5m"
+    assert payload["summary"]["trading_context_timeframe"] == "1h"
+    assert payload["summary"]["trading_mode_warning"] == ""
+
+
 async def test_operator_console_route_is_available(client: AsyncClient) -> None:
     response = await client.get("/operator")
 
