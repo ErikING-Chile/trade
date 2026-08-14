@@ -2530,6 +2530,7 @@ async def test_manual_testnet_order_preview_success_shape(tmp_path: Path) -> Non
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2606,6 +2607,54 @@ async def test_manual_testnet_order_preview_success_shape(tmp_path: Path) -> Non
     assert payload["order"]["notional"] == "25.00"
 
 
+async def test_manual_testnet_order_place_endpoint_blocks_when_execution_flag_disabled(
+    tmp_path: Path,
+) -> None:
+    """RES-001: the kill-switch surfaces as an explicit 403 at the API boundary.
+
+    All approvals and artifacts are seeded, so only the missing
+    testnet_execution.enabled flag can block placement.
+    """
+    _seed_manual_testnet_order_runtime_state(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        execution_mode="testnet",
+        operator_token=STRONG_OPERATOR_TOKEN,
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        run_records_file=str(tmp_path / "runs.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/operator/manual-testnet-order/place",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json={
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "type": "LIMIT",
+                "quantity": "0.00100000",
+                "price": "25000.00",
+                "clientOrderId": "disabled-flag-api-canary-1",
+            },
+        )
+
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert "testnet_execution.enabled" in detail["message"]
+    assert detail["audit_record"]["status"] == "blocked"
+    assert detail["audit_record"]["reason"].startswith("Testnet execution is disabled")
+
+
 async def test_manual_testnet_order_signal_proposal_preview_is_local_only_and_never_places(
     tmp_path: Path,
 ) -> None:
@@ -2622,6 +2671,7 @@ async def test_manual_testnet_order_signal_proposal_preview_is_local_only_and_ne
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2683,6 +2733,7 @@ async def test_strategy_signal_preview_returns_reasoning_without_auto_place(tmp_
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2736,6 +2787,7 @@ async def test_strategy_signal_preview_creates_confirmable_proposal_and_reuses_s
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2828,6 +2880,7 @@ async def test_strategy_signal_preview_blocks_stale_stored_snapshot_reuse(tmp_pa
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2889,6 +2942,7 @@ async def test_manual_testnet_order_signal_proposal_preview_fails_closed_on_corr
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -2949,6 +3003,7 @@ async def test_manual_testnet_order_proposal_confirm_requires_auth_and_exact_pre
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -3103,6 +3158,7 @@ async def test_manual_testnet_order_proposal_confirm_fails_closed(
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport = ASGITransport(app=app)
@@ -3188,6 +3244,7 @@ async def test_manual_testnet_order_proposal_confirm_preserves_proposal_linkage_
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -3270,6 +3327,7 @@ async def test_manual_testnet_order_proposal_confirm_returns_bounded_detail(
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     monkeypatch.setattr(
@@ -3395,6 +3453,7 @@ async def test_manual_testnet_order_place_success_shape_and_sanitization(
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -3476,6 +3535,7 @@ async def test_manual_testnet_order_status_open_orders_and_cancel_success(
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -3707,6 +3767,7 @@ async def test_manual_testnet_order_place_http_detail_includes_bounded_exchange_
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -3834,6 +3895,7 @@ async def test_manual_testnet_order_preserves_http_behavior_when_audit_write_fai
         artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
         run_records_file=str(tmp_path / "runs.json"),
         operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
         manual_testnet_order_runtime={
             "enabled": scenario != "blocked",
             "timeout_seconds": 1.0,

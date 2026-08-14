@@ -262,11 +262,16 @@ class TestnetAdapterSettings(BaseModel):
 
 
 class TestnetExecutionSettings(BaseModel):
-    """Single enablement gate for real testnet order execution and reports (D1).
+    """Kill-switch for real testnet order execution and readiness reports (D1).
 
-    Defaults to ``enabled=False``, preserving today's hard-disabled behavior.
-    Enabling is only valid when the whole Settings object runs in testnet mode
-    against the exact bounded spot testnet base URL (checked by Settings).
+    ``enabled`` is a NECESSARY condition for the manual testnet order runtime:
+    while False, placement, preview, lookup, and cancellation are blocked with
+    an explicit audited reason even when every other gate passes. Defaults to
+    ``enabled=False``, preserving the hard-disabled behavior. Enabling alone is
+    NOT sufficient: the whole Settings object must also run in testnet mode
+    against the exact bounded spot testnet base URL (checked by Settings), the
+    manual testnet order runtime must be enabled, and the human approval gates
+    must be satisfied at request time.
     """
 
     enabled: bool = False

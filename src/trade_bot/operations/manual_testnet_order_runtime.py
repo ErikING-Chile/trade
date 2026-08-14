@@ -2098,6 +2098,8 @@ def _blocked_reason(
     authenticated_runtime_preflight_ready: bool,
     allow_recovery_during_pause: bool = False,
 ) -> str | None:
+    if settings.testnet_execution.enabled is False:
+        return "Testnet execution is disabled by testnet_execution.enabled"
     runtime_settings = settings.manual_testnet_order_runtime
     if runtime_settings.enabled is False:
         return "Manual testnet order runtime enablement is disabled"
