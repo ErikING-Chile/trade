@@ -15,6 +15,11 @@ from conftest import BASELINE_CONTEXT_TIMEFRAME, BASELINE_SETUP_TIMEFRAME
 
 from trade_bot.core.config import Settings
 from trade_bot.exchange import validate_binance_spot_testnet_contract
+from trade_bot.operations.allowlist import (
+    AllowlistEntry,
+    AllowlistStatus,
+    LocalManualTestnetOrderAllowlistRepository,
+)
 from trade_bot.operations.approvals import ApprovalStatus, LocalApprovalRepository
 from trade_bot.operations.artifact_reviews import (
     ArtifactReviewDecision,
@@ -4579,6 +4584,155 @@ def test_manual_testnet_order_proposal_repository_persist_failure_rolls_back_and
     assert "proposal store persist failed: disk full" in cast(str, storage["reason"])
     assert repository.list_records() == ()
     assert marker_path.exists() is True
+
+
+def test_manual_testnet_order_allowlist_approve_creates_active_entry_and_persists(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+
+    entry = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trusted pair after manual review",
+    )
+
+    assert entry.status is AllowlistStatus.ACTIVE
+    assert entry.strategy == "long_pullback"
+    assert entry.symbol == "BTCUSDT"
+    assert entry.operator_label == "operator-a"
+    assert entry.reason == "Trusted pair after manual review"
+    assert entry.entry_id
+    assert entry.created_at == entry.updated_at
+    assert entry.revoked_at is None
+    assert path.exists() is True
+    reloaded = LocalManualTestnetOrderAllowlistRepository(path)
+    assert reloaded.has_active("long_pullback", "BTCUSDT") is True
+
+
+def test_manual_testnet_order_allowlist_has_active_flips_on_revoke(tmp_path: Path) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+    repository.approve(
+        strategy="long_breakout",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Initial trust",
+    )
+
+    revoked = repository.revoke(
+        strategy="long_breakout",
+        symbol="BTCUSDT",
+        operator_label="operator-b",
+        reason="Operator retracted trust",
+    )
+
+    assert repository.has_active("long_breakout", "BTCUSDT") is False
+    assert revoked.status is AllowlistStatus.REVOKED
+    assert revoked.revoked_at is not None
+    assert revoked.revocation_reason == "Operator retracted trust"
+    reloaded = LocalManualTestnetOrderAllowlistRepository(path)
+    assert reloaded.has_active("long_breakout", "BTCUSDT") is False
+
+
+def test_manual_testnet_order_allowlist_list_entries_orders_most_recent_first(
+    tmp_path: Path,
+) -> None:
+    repository = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    first = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="First trust",
+    )
+    second = repository.approve(
+        strategy="long_breakout",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Second trust",
+    )
+
+    entries = repository.list_entries()
+
+    assert entries[0].entry_id == second.entry_id
+    assert entries[1].entry_id == first.entry_id
+    assert all(isinstance(entry, AllowlistEntry) for entry in entries)
+
+
+def test_manual_testnet_order_allowlist_revoke_unknown_pair_raises(tmp_path: Path) -> None:
+    repository = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+
+    with pytest.raises(ValueError, match="allowlist entry not found"):
+        repository.revoke(
+            strategy="long_pullback",
+            symbol="BTCUSDT",
+            operator_label="operator-a",
+            reason="Nothing to revoke",
+        )
+
+
+def test_manual_testnet_order_allowlist_quarantines_corrupt_store(tmp_path: Path) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    path.write_text("{not-json", encoding="utf-8")
+
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+    storage = repository.storage_status()
+
+    assert repository.list_entries() == ()
+    assert storage is not None
+    assert storage == {
+        "storage_path_configured": True,
+        "storage_path": str(path),
+        "degraded": True,
+        "reason": cast(str, storage["reason"]),
+        "recovery_required": True,
+        "recovery_kind": "corrupt_store",
+        "recovery_reason": cast(str, storage["recovery_reason"]),
+        "quarantine_path": cast(str, storage["quarantine_path"]),
+        "fallback_sink_path": None,
+        "record_count": 0,
+    }
+    assert "allowlist store load failed" in cast(str, storage["reason"])
+    assert "operator review required" in cast(str, storage["recovery_reason"])
+    assert Path(cast(str, storage["quarantine_path"])).exists()
+    assert path.exists() is False
+    entry = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Still usable after quarantine",
+    )
+    assert entry.status is AllowlistStatus.ACTIVE
+
+
+def test_manual_testnet_order_allowlist_mutations_invoke_audit_sink(tmp_path: Path) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    recorded: list[tuple[str, AllowlistEntry]] = []
+
+    def audit_sink(operation: str, entry: AllowlistEntry) -> None:
+        recorded.append((operation, entry))
+
+    repository = LocalManualTestnetOrderAllowlistRepository(path, audit_sink=audit_sink)
+    repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trust after review",
+    )
+    repository.revoke(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-b",
+        reason="Retract trust",
+    )
+
+    assert [(operation, entry.strategy) for operation, entry in recorded] == [
+        ("approve", "long_pullback"),
+        ("revoke", "long_pullback"),
+    ]
+    assert all(entry.operator_label in {"operator-a", "operator-b"} for _, entry in recorded)
 
 
 async def test_manual_testnet_order_persist_failure_writes_durable_fallback_and_marker(
