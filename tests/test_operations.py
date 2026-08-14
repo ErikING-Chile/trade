@@ -98,12 +98,14 @@ from trade_bot.operations.manual_testnet_order_runtime import (
     ManualTestnetOrderLookup,
     ManualTestnetOrderRuntimeError,
     cancel_manual_order,
+    confirm_manual_limit_buy_signal_preview,
     fetch_manual_order_status,
     list_manual_open_orders,
     manual_testnet_order_audit_record_to_dict,
     place_manual_limit_buy_order,
     plan_manual_limit_buy_signal_preview,
     preview_manual_limit_buy_order,
+    propose_manual_limit_buy_signal_preview,
 )
 from trade_bot.operations.pause import LocalOperationalPauseRepository
 from trade_bot.operations.pre_testnet_readiness import (
@@ -4733,6 +4735,331 @@ def test_manual_testnet_order_allowlist_mutations_invoke_audit_sink(tmp_path: Pa
         ("revoke", "long_pullback"),
     ]
     assert all(entry.operator_label in {"operator-a", "operator-b"} for _, entry in recorded)
+
+
+async def test_manual_testnet_order_allowlist_approved_pair_auto_executes_without_confirm(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    allowlist.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trusted pair",
+    )
+    proposals = LocalManualTestnetOrderProposalRepository(tmp_path / "proposals.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="binance-key-must-not-be-used",
+        binance_api_secret="binance-secret-must-not-be-used",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport_calls: list[str] = []
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        del timeout_seconds
+        assert headers == {"X-MBX-APIKEY": "placeholder-key"}
+        transport_calls.append(url)
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "BTCUSDT",
+                "orderId": 987654321,
+                "clientOrderId": "auto-execute-canary-1",
+                "transactTime": 1760000000000,
+                "status": "NEW",
+            },
+        )
+
+    result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=ManualLimitBuySignal(
+            signal_type="long_pullback",
+            entry="25000.00",
+            stop="24500.00",
+            target="26000.00",
+        ),
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+        transport=success_transport,
+    )
+
+    assert result["proposal_kind"] == "manual_testnet_limit_buy_signal_preview_auto_executed"
+    assert result["result_kind"] == "manual_testnet_limit_buy_place"
+    order = cast(dict[str, object], result["order"])
+    assert order["exchange_order_id"] == 987654321
+    metadata = cast(dict[str, object], result["metadata"])
+    assert metadata["allowlist_auto_executed"] is True
+    assert metadata["automated_placement"] is True
+    assert metadata["strategy"] == "long_pullback"
+    assert len(transport_calls) == 1
+    assert proposals.list_records() == ()
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.operation == "manual_limit_buy_place"
+    assert latest.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+
+
+async def test_manual_testnet_order_allowlist_unapproved_pair_still_requires_confirm(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    proposals = LocalManualTestnetOrderProposalRepository(tmp_path / "proposals.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport_called = False
+
+    async def transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_called
+        del url, headers, timeout_seconds
+        transport_called = True
+        return httpx.Response(200, json={})
+
+    result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=ManualLimitBuySignal(
+            signal_type="long_pullback",
+            entry="25000.00",
+            stop="24500.00",
+            target="26000.00",
+        ),
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+        transport=transport,
+    )
+
+    assert result["proposal_kind"] == "manual_testnet_limit_buy_signal_preview_proposal"
+    assert cast(dict[str, object], result["proposal"])["requires_explicit_confirmation"] is True
+    assert transport_called is False
+    assert len(proposals.list_records()) == 1
+
+
+async def test_manual_testnet_order_direct_place_blocked_for_unapproved_pair(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport_called = False
+
+    async def transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_called
+        del url, headers, timeout_seconds
+        transport_called = True
+        return httpx.Response(200, json={})
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await place_manual_limit_buy_order(
+            settings,
+            request=ManualLimitBuyOrderRequest(
+                symbol="BTCUSDT",
+                side="BUY",
+                order_type="LIMIT",
+                quantity="0.00100000",
+                price="25000.00",
+            ),
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            allowlist=allowlist,
+            strategy="long_pullback",
+            transport=transport,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "requires preview and explicit confirmation" in str(exc_info.value)
+    assert transport_called is False
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is ManualTestnetOrderAttemptStatus.BLOCKED
+    assert latest.operation == "manual_limit_buy_place"
+
+
+async def test_manual_testnet_order_allowlist_revoked_pair_requires_confirm_again(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    allowlist.approve(
+        strategy="long_breakout",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trusted pair",
+    )
+    allowlist.revoke(
+        strategy="long_breakout",
+        symbol="BTCUSDT",
+        operator_label="operator-b",
+        reason="Retract trust",
+    )
+    proposals = LocalManualTestnetOrderProposalRepository(tmp_path / "proposals.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport_called = False
+
+    async def transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_called
+        del url, headers, timeout_seconds
+        transport_called = True
+        return httpx.Response(200, json={})
+
+    result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=ManualLimitBuySignal(
+            signal_type="long_breakout",
+            entry="25000.00",
+            stop="24500.00",
+            target="26000.00",
+        ),
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+        transport=transport,
+    )
+
+    assert result["proposal_kind"] == "manual_testnet_limit_buy_signal_preview_proposal"
+    assert cast(dict[str, object], result["proposal"])["requires_explicit_confirmation"] is True
+    assert transport_called is False
+    assert allowlist.has_active("long_breakout", "BTCUSDT") is False
+
+
+async def test_manual_testnet_order_confirmed_placement_grants_allowlist_trust(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = LocalManualTestnetOrderAllowlistRepository(tmp_path / "allowlist.json")
+    proposals = LocalManualTestnetOrderProposalRepository(tmp_path / "proposals.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="binance-key-must-not-be-used",
+        binance_api_secret="binance-secret-must-not-be-used",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    signal = ManualLimitBuySignal(
+        signal_type="long_pullback",
+        entry="25000.00",
+        stop="24500.00",
+        target="26000.00",
+    )
+    created_at = datetime.now(UTC)
+    request, _ = plan_manual_limit_buy_signal_preview(signal, created_at=created_at)
+    proposal_result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=signal,
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+    )
+    proposal_id = str(cast(dict[str, object], proposal_result["proposal"])["proposal_id"])
+    transport_called = False
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_called
+        del timeout_seconds
+        assert headers == {"X-MBX-APIKEY": "placeholder-key"}
+        transport_called = True
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "BTCUSDT",
+                "orderId": 555666777,
+                "clientOrderId": "confirm-trust-canary-1",
+                "transactTime": 1760000000000,
+                "status": "NEW",
+            },
+        )
+
+    result = await confirm_manual_limit_buy_signal_preview(
+        settings,
+        proposal_id=proposal_id,
+        request=request,
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+        transport=success_transport,
+    )
+
+    assert result.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+    assert transport_called is True
+    assert allowlist.has_active("long_pullback", "BTCUSDT") is True
+    records = audits.list_records()
+    place_record = next(
+        record for record in records if record.operation == "manual_limit_buy_place"
+    )
+    assert place_record.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+    approve_record = next(
+        record
+        for record in records
+        if record.operation == "manual_testnet_order_allowlist_approve"
+    )
+    assert approve_record.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+    assert cast("dict[str, object] | None", approve_record.response_metadata)[
+        "operator_label"
+    ] == "confirmed-preview-placement"
 
 
 async def test_manual_testnet_order_persist_failure_writes_durable_fallback_and_marker(

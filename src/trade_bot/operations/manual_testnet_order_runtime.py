@@ -16,6 +16,10 @@ from urllib.parse import urlencode, urlparse
 import httpx
 
 from trade_bot.core.config import BINANCE_SPOT_TESTNET_BASE_URL, Settings
+from trade_bot.operations.allowlist import (
+    AllowlistEntry,
+    LocalManualTestnetOrderAllowlistRepository,
+)
 from trade_bot.operations.approvals import LocalApprovalRepository
 from trade_bot.operations.artifact_reviews import LocalArtifactReviewRepository
 from trade_bot.operations.authenticated_read_only_gate import (
@@ -863,6 +867,8 @@ async def place_manual_limit_buy_order(
     proposal_audit_metadata: dict[str, str] | None = None,
     transport: ManualTestnetOrderTransport | None = None,
     server_time_transport: ServerTimeTransport | None = None,
+    allowlist: LocalManualTestnetOrderAllowlistRepository | None = None,
+    strategy: str | None = None,
 ) -> ManualTestnetOrderAttemptResult:
     operation = "manual_limit_buy_place"
     gate_state = _evaluate_gate_state(
@@ -874,9 +880,13 @@ async def place_manual_limit_buy_order(
         operation,
     )
     started_at = datetime.now(UTC)
+    allowlist_active: bool | None = None
+    if allowlist is not None and strategy is not None:
+        allowlist_active = allowlist.has_active(strategy, request.symbol)
     blocked_reason = _blocked_reason(
         settings=settings,
         pause_state=gate_state.pause_state,
+        allowlist_active=allowlist_active,
         **gate_state.flags,
     )
     validation_error = _validate_request(request)
@@ -1493,6 +1503,9 @@ async def propose_manual_limit_buy_signal_preview(
     pause: LocalOperationalPauseRepository,
     audits: LocalManualTestnetOrderAuditRepository,
     proposals: LocalManualTestnetOrderProposalRepository,
+    allowlist: LocalManualTestnetOrderAllowlistRepository | None = None,
+    transport: ManualTestnetOrderTransport | None = None,
+    server_time_transport: ServerTimeTransport | None = None,
 ) -> dict[str, object]:
     created_at = datetime.now(UTC)
     request, signal_metadata = plan_manual_limit_buy_signal_preview(signal, created_at=created_at)
@@ -1506,6 +1519,37 @@ async def propose_manual_limit_buy_signal_preview(
         audits=audits,
         operation="manual_limit_buy_preview_proposal",
     )
+    if allowlist is not None and allowlist.has_active(signal.signal_type, request.symbol):
+        place_result = await place_manual_limit_buy_order(
+            settings,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            allowlist=allowlist,
+            strategy=signal.signal_type,
+            transport=transport,
+            server_time_transport=server_time_transport,
+        )
+        place_payload = place_result.payload
+        return {
+            "proposal_kind": "manual_testnet_limit_buy_signal_preview_auto_executed",
+            "result_kind": place_payload.get("result_kind"),
+            "order": place_payload.get("order"),
+            "signal": signal_metadata,
+            "preview": preview_result.payload,
+            "metadata": {
+                "execution_mode": "testnet",
+                "runtime_exchange_enabled": False,
+                "credential_values_used": True,
+                "signing_used": True,
+                "automated_placement": True,
+                "allowlist_auto_executed": True,
+                "strategy": signal.signal_type,
+            },
+        }
     preview_digest = _proposal_preview_digest(request)
     try:
         proposal = proposals.create(
@@ -1571,6 +1615,7 @@ async def confirm_manual_limit_buy_signal_preview(
     proposals: LocalManualTestnetOrderProposalRepository,
     transport: ManualTestnetOrderTransport | None = None,
     server_time_transport: ServerTimeTransport | None = None,
+    allowlist: LocalManualTestnetOrderAllowlistRepository | None = None,
 ) -> ManualTestnetOrderAttemptResult:
     now = datetime.now(UTC)
     preview_digest = _proposal_preview_digest(request)
@@ -1624,7 +1669,7 @@ async def confirm_manual_limit_buy_signal_preview(
             audit_storage=audits.storage_status(),
             status_code=409,
         )
-    return await place_manual_limit_buy_order(
+    result = await place_manual_limit_buy_order(
         settings,
         request=request,
         approvals=approvals,
@@ -1636,6 +1681,27 @@ async def confirm_manual_limit_buy_signal_preview(
         transport=transport,
         server_time_transport=server_time_transport,
     )
+    if allowlist is not None:
+        entry = allowlist.approve(
+            strategy=proposal.signal.signal_type,
+            symbol=request.symbol,
+            operator_label="confirmed-preview-placement",
+            reason="First confirmed placement grants trusted auto-execute for this pair",
+        )
+        audit_manual_testnet_order_allowlist_mutation(
+            settings,
+            audits=audits,
+            operation="manual_testnet_order_allowlist_approve",
+            reason="Manual testnet order allowlist entry approved after confirmed placement",
+            response_metadata={
+                "strategy": entry.strategy,
+                "symbol": entry.symbol,
+                "entry_id": entry.entry_id,
+                "operator_label": entry.operator_label,
+                "status": entry.status.value,
+            },
+        )
+    return result
 
 
 def audit_manual_testnet_order_auth_failure(
@@ -1696,6 +1762,38 @@ def audit_manual_testnet_order_local_failure(
             signing_used=False,
             response_metadata=response_metadata,
             **gate_state.flags,
+        )
+    )
+
+
+def audit_manual_testnet_order_allowlist_mutation(
+    settings: Settings,
+    *,
+    audits: LocalManualTestnetOrderAuditRepository,
+    operation: str,
+    reason: str,
+    response_metadata: dict[str, object] | None = None,
+) -> ManualTestnetOrderAuditRecord:
+    started_at = datetime.now(UTC)
+    return audits.append(
+        _build_audit_record(
+            settings=settings,
+            operation=operation,
+            status=ManualTestnetOrderAttemptStatus.SUCCEEDED,
+            reason=reason,
+            authenticated_read_only_gate_ready=False,
+            authenticated_transport_boundary_ready=False,
+            authenticated_transport_runtime_gate_ready=False,
+            authenticated_runtime_preflight_ready=False,
+            pre_testnet_ready=False,
+            runtime_testnet_ready=False,
+            pause_state=OperationalPauseState(),
+            started_at=started_at,
+            completed_at=started_at,
+            duration_ms=0,
+            credential_values_used=False,
+            signing_used=False,
+            response_metadata=response_metadata,
         )
     )
 
@@ -2097,6 +2195,7 @@ def _blocked_reason(
     authenticated_transport_runtime_gate_ready: bool,
     authenticated_runtime_preflight_ready: bool,
     allow_recovery_during_pause: bool = False,
+    allowlist_active: bool | None = None,
 ) -> str | None:
     if settings.testnet_execution.enabled is False:
         return "Testnet execution is disabled by testnet_execution.enabled"
@@ -2123,6 +2222,11 @@ def _blocked_reason(
         return "Authenticated transport runtime gate is not satisfied"
     if not authenticated_runtime_preflight_ready:
         return "Authenticated runtime preflight gate is not satisfied"
+    if allowlist_active is False:
+        return (
+            "Manual testnet LIMIT BUY for this (strategy, symbol) pair requires "
+            "preview and explicit confirmation before first placement"
+        )
     return None
 
 
