@@ -17,7 +17,6 @@ import httpx
 
 from trade_bot.core.config import BINANCE_SPOT_TESTNET_BASE_URL, Settings
 from trade_bot.operations.allowlist import (
-    AllowlistEntry,
     LocalManualTestnetOrderAllowlistRepository,
 )
 from trade_bot.operations.approvals import LocalApprovalRepository

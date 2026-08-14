@@ -16,6 +16,11 @@ from trade_bot.api.visualizer import build_visualizer_payload
 from trade_bot.core.config import Settings, get_settings
 from trade_bot.db.session import check_database_ready
 from trade_bot.exchange import ContractValidationError, validate_binance_spot_testnet_contract
+from trade_bot.operations.allowlist import (
+    AllowlistEntry,
+    LocalManualTestnetOrderAllowlistRepository,
+    allowlist_entry_to_dict,
+)
 from trade_bot.operations.approvals import (
     LocalApprovalRepository,
     OperatorApproval,
@@ -92,6 +97,7 @@ from trade_bot.operations.manual_testnet_order_runtime import (
     ManualTestnetOrderLookup,
     ManualTestnetOrderRuntimeError,
     ManualTestnetOrderTransport,
+    audit_manual_testnet_order_allowlist_mutation,
     audit_manual_testnet_order_auth_failure,
     cancel_manual_order,
     confirm_manual_limit_buy_signal_preview,
@@ -237,6 +243,13 @@ class ManualLimitBuySignalProposalRequestBody(BaseModel):
 class ManualLimitBuyProposalConfirmRequestBody(BaseModel):
     proposal_id: str = Field(alias="proposalId", min_length=1, max_length=40)
     preview: ManualLimitBuyOrderRequestBody
+
+
+class ManualTestnetOrderAllowlistApproveRequestBody(BaseModel):
+    strategy: str = Field(min_length=1, max_length=40)
+    symbol: str = Field(min_length=7, max_length=20)
+    reason: str = Field(default="Manual operator approval", min_length=1, max_length=200)
+    operator_label: str = Field(alias="operatorLabel", min_length=1, max_length=80)
 
 
 class StrategyTimeframeSnapshotBody(BaseModel):
@@ -470,6 +483,35 @@ def get_manual_testnet_order_proposal_repository(
     )
 
 
+def get_manual_testnet_order_allowlist_repository(
+    settings: Annotated[Settings, Depends(get_settings)],
+    audits: Annotated[
+        LocalManualTestnetOrderAuditRepository,
+        Depends(get_manual_testnet_order_audit_repository),
+    ],
+) -> LocalManualTestnetOrderAllowlistRepository:
+
+    def audit_sink(
+        operation: str, entry: AllowlistEntry, operator_label: str
+    ) -> None:
+        metadata = allowlist_entry_to_dict(entry)
+        metadata["operator_label"] = operator_label
+        audit_manual_testnet_order_allowlist_mutation(
+            settings,
+            audits=audits,
+            operation=f"manual_testnet_order_allowlist_{operation}",
+            reason=f"Manual testnet order allowlist entry {operation}d",
+            response_metadata=metadata,
+        )
+
+    return LocalManualTestnetOrderAllowlistRepository(
+        Path(settings.read_only_connectivity_audit_file).with_name(
+            "manual_testnet_order_allowlist.json"
+        ),
+        audit_sink=audit_sink,
+    )
+
+
 def get_strategy_signal_repository(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> LocalStrategySignalRepository:
@@ -554,6 +596,24 @@ def _require_manual_testnet_order_operator_auth(
                 ),
             },
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _require_manual_testnet_execution_scope(*, settings: Settings) -> None:
+    if settings.execution_mode != "testnet":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": (
+                    "Manual testnet order allowlist management "
+                    "requires EXECUTION_MODE=testnet"
+                )
+            },
+        )
+    if not settings.testnet_execution.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"message": "Manual testnet order execution is disabled"},
         )
 
 
@@ -1491,6 +1551,8 @@ async def list_manual_testnet_order_audit(
             "manual_order_status_fetch",
             "manual_open_orders_list",
             "manual_order_cancel",
+            "manual_testnet_order_allowlist_approve",
+            "manual_testnet_order_allowlist_revoke",
         ],
         "storage": cast(
             "dict[str, object] | None",
@@ -1526,11 +1588,19 @@ async def preview_strategy_signal_proposal(
         LocalManualTestnetOrderProposalRepository,
         Depends(get_manual_testnet_order_proposal_repository),
     ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
     strategy_signal_repository: Annotated[
         LocalStrategySignalRepository,
         Depends(get_strategy_signal_repository),
     ],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
+    transport: Annotated[
+        ManualTestnetOrderTransport | None,
+        Depends(get_manual_limit_buy_place_transport),
+    ],
 ) -> dict[str, object]:
     _require_manual_testnet_order_operator_auth(
         settings=settings,
@@ -1596,6 +1666,8 @@ async def preview_strategy_signal_proposal(
                 pause=pause,
                 audits=audits,
                 proposals=proposals,
+                allowlist=allowlist,
+                transport=transport,
             )
             evaluation_payload["proposal_payload"] = {
                 "proposal": proposal_payload.get("proposal"),
@@ -1675,7 +1747,15 @@ async def preview_manual_testnet_order_from_signal(
         LocalManualTestnetOrderProposalRepository,
         Depends(get_manual_testnet_order_proposal_repository),
     ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
+    transport: Annotated[
+        ManualTestnetOrderTransport | None,
+        Depends(get_manual_limit_buy_place_transport),
+    ],
 ) -> dict[str, object]:
     _require_manual_testnet_order_operator_auth(
         settings=settings,
@@ -1703,6 +1783,8 @@ async def preview_manual_testnet_order_from_signal(
                     pause=pause,
                     audits=audits,
                     proposals=proposals,
+                    allowlist=allowlist,
+                    transport=transport,
                 )
             ),
         )
@@ -1814,6 +1896,10 @@ async def confirm_manual_testnet_order_proposal(
         LocalManualTestnetOrderProposalRepository,
         Depends(get_manual_testnet_order_proposal_repository),
     ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
     transport: Annotated[
         ManualTestnetOrderTransport | None,
@@ -1844,6 +1930,7 @@ async def confirm_manual_testnet_order_proposal(
             pause=pause,
             audits=audits,
             proposals=proposals,
+            allowlist=allowlist,
             transport=transport,
         )
     except ManualTestnetOrderRuntimeError as exc:
@@ -2129,6 +2216,120 @@ async def cancel_manual_testnet_order(
             },
         ) from exc
     return cast("dict[str, object]", _sanitize_public_value(result.payload))
+
+
+@router.post("/api/v1/operator/manual-testnet-order/allowlist/approve")
+async def approve_manual_testnet_order_allowlist_entry(
+    request: ManualTestnetOrderAllowlistApproveRequestBody,
+    settings: Annotated[Settings, Depends(get_settings)],
+    audits: Annotated[
+        LocalManualTestnetOrderAuditRepository,
+        Depends(get_manual_testnet_order_audit_repository),
+    ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
+) -> dict[str, object]:
+    _require_manual_testnet_order_operator_auth(
+        settings=settings,
+        credentials=credentials,
+        audits=audits,
+        operation="manual_testnet_order_allowlist_approve",
+    )
+    _require_manual_testnet_execution_scope(settings=settings)
+    entry = allowlist.approve(
+        strategy=request.strategy,
+        symbol=request.symbol,
+        operator_label=request.operator_label,
+        reason=request.reason,
+    )
+    return cast(
+        "dict[str, object]",
+        _sanitize_public_value(
+            {"status": "approved", "entry": allowlist_entry_to_dict(entry)}
+        ),
+    )
+
+
+@router.delete("/api/v1/operator/manual-testnet-order/allowlist/{strategy}/{symbol}")
+async def revoke_manual_testnet_order_allowlist_entry(
+    strategy: str,
+    symbol: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    audits: Annotated[
+        LocalManualTestnetOrderAuditRepository,
+        Depends(get_manual_testnet_order_audit_repository),
+    ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
+    reason: Annotated[str, Query(min_length=1, max_length=200)] = "Operator revoke",
+    operator_label: Annotated[str, Query(alias="operatorLabel", min_length=1, max_length=80)] = (
+        "operator"
+    ),
+) -> dict[str, object]:
+    _require_manual_testnet_order_operator_auth(
+        settings=settings,
+        credentials=credentials,
+        audits=audits,
+        operation="manual_testnet_order_allowlist_revoke",
+    )
+    _require_manual_testnet_execution_scope(settings=settings)
+    try:
+        entry = allowlist.revoke(
+            strategy=strategy,
+            symbol=symbol,
+            operator_label=operator_label,
+            reason=reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"message": str(exc)},
+        ) from exc
+    return cast(
+        "dict[str, object]",
+        _sanitize_public_value(
+            {"status": "revoked", "entry": allowlist_entry_to_dict(entry)}
+        ),
+    )
+
+
+@router.get("/api/v1/operator/manual-testnet-order/allowlist/status")
+async def manual_testnet_order_allowlist_status(
+    settings: Annotated[Settings, Depends(get_settings)],
+    audits: Annotated[
+        LocalManualTestnetOrderAuditRepository,
+        Depends(get_manual_testnet_order_audit_repository),
+    ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
+) -> dict[str, object]:
+    _require_manual_testnet_order_operator_auth(
+        settings=settings,
+        credentials=credentials,
+        audits=audits,
+        operation="manual_testnet_order_allowlist_status",
+    )
+    _require_manual_testnet_execution_scope(settings=settings)
+    return cast(
+        "dict[str, object]",
+        _sanitize_public_value(
+            {
+                "entries": [
+                    allowlist_entry_to_dict(entry) for entry in allowlist.list_entries()
+                ],
+                "storage": allowlist.storage_status(),
+            }
+        ),
+    )
 
 
 @router.post(

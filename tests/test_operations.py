@@ -4711,10 +4711,10 @@ def test_manual_testnet_order_allowlist_quarantines_corrupt_store(tmp_path: Path
 
 def test_manual_testnet_order_allowlist_mutations_invoke_audit_sink(tmp_path: Path) -> None:
     path = tmp_path / "manual_testnet_order_allowlist.json"
-    recorded: list[tuple[str, AllowlistEntry]] = []
+    recorded: list[tuple[str, AllowlistEntry, str]] = []
 
-    def audit_sink(operation: str, entry: AllowlistEntry) -> None:
-        recorded.append((operation, entry))
+    def audit_sink(operation: str, entry: AllowlistEntry, operator_label: str) -> None:
+        recorded.append((operation, entry, operator_label))
 
     repository = LocalManualTestnetOrderAllowlistRepository(path, audit_sink=audit_sink)
     repository.approve(
@@ -4730,11 +4730,14 @@ def test_manual_testnet_order_allowlist_mutations_invoke_audit_sink(tmp_path: Pa
         reason="Retract trust",
     )
 
-    assert [(operation, entry.strategy) for operation, entry in recorded] == [
-        ("approve", "long_pullback"),
-        ("revoke", "long_pullback"),
+    assert [
+        (operation, entry.strategy, operator_label)
+        for operation, entry, operator_label in recorded
+    ] == [
+        ("approve", "long_pullback", "operator-a"),
+        ("revoke", "long_pullback", "operator-b"),
     ]
-    assert all(entry.operator_label in {"operator-a", "operator-b"} for _, entry in recorded)
+    assert all(entry.operator_label in {"operator-a", "operator-b"} for _, entry, _ in recorded)
 
 
 async def test_manual_testnet_order_allowlist_approved_pair_auto_executes_without_confirm(

@@ -50,7 +50,9 @@ class LocalManualTestnetOrderAllowlistRepository:
         self,
         path: str | Path | None = None,
         *,
-        audit_sink: Callable[[str, AllowlistEntry], None] | None = None,
+        audit_sink: (
+            Callable[[str, AllowlistEntry, str], None] | None
+        ) = None,
     ) -> None:
         self.path = Path(path) if path is not None else None
         self.audit_sink = audit_sink
@@ -88,7 +90,7 @@ class LocalManualTestnetOrderAllowlistRepository:
         )
         self._entries.insert(0, entry)
         self._persist()
-        self._emit_audit("approve", entry)
+        self._emit_audit("approve", entry, operator_label)
         return entry
 
     def revoke(
@@ -113,7 +115,7 @@ class LocalManualTestnetOrderAllowlistRepository:
                 )
                 self._entries[index] = updated
                 self._persist()
-                self._emit_audit("revoke", updated)
+                self._emit_audit("revoke", updated, operator_label)
                 return updated
         msg = "allowlist entry not found"
         raise ValueError(msg)
@@ -160,11 +162,15 @@ class LocalManualTestnetOrderAllowlistRepository:
         temporary_path.write_text(encoded, encoding="utf-8")
         os.replace(temporary_path, self.path)
 
-    def _emit_audit(self, operation: str, entry: AllowlistEntry) -> None:
+    def _emit_audit(
+        self, operation: str, entry: AllowlistEntry, operator_label: str
+    ) -> None:
         if self.audit_sink is not None:
-            self.audit_sink(operation, entry)
+            self.audit_sink(operation, entry, operator_label)
 
     def _quarantine_unreadable_store(self, exc: OSError | ValueError | TypeError) -> None:
+        if self.path is None:
+            return
         quarantine_path = self.path.with_name(
             f"{self.path.name}.corrupt-{datetime.now(UTC).timestamp():.0f}"
         )
