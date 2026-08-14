@@ -176,20 +176,27 @@ def evaluate_testnet_readiness(
         BrokerCapabilityContract(
             key="order_placement",
             status=BrokerCapabilityStatus.DISABLED,
-            description="Exchange order placement and cancellation are hard-disabled in Phase 20.",
+            description=(
+                "The adapter stays report-only; bounded manual testnet order placement and "
+                "cancellation run through the Phase 42 manual runtime only when explicitly "
+                "enabled and approved."
+            ),
         ),
         BrokerCapabilityContract(
             key="credential_use",
             status=BrokerCapabilityStatus.REPORT_ONLY,
             description=(
-                "Configured credentials are checked only for placeholder readiness; "
-                "dry-run signing uses explicit in-memory fixture secrets only."
+                "Configured credentials are checked only for placeholder readiness; real "
+                "signing values come from the dedicated testnet environment credentials used "
+                "exclusively by the manual order runtime signing path."
             ),
         ),
         BrokerCapabilityContract(
             key="runtime_trading_loop",
             status=BrokerCapabilityStatus.DISABLED,
-            description="No live or testnet strategy execution loop exists in Phase 20.",
+            description=(
+                "No live or testnet strategy execution loop exists; autopilot stays disabled."
+            ),
         ),
     )
     adapter_status = testnet_adapter_status_to_dict(
@@ -242,7 +249,7 @@ def evaluate_testnet_readiness(
         ready=not failed and not pending,
         report_only=True,
         approval_type="testnet_readiness",
-        runtime_exchange_enabled=False,
+        runtime_exchange_enabled=settings.testnet_execution.enabled,
         adapter_status=adapter_status,
         client_boundary=client_boundary,
         broker_capabilities=broker_capabilities,

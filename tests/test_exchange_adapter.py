@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import trade_bot.exchange.binance_testnet as binance_testnet
-from trade_bot.core.config import Settings
+from trade_bot.core.config import Settings, TestnetAdapterSettings
 from trade_bot.exchange import (
     BinanceSpotTestnetAdapter,
     ContractValidationError,
@@ -32,7 +32,7 @@ from trade_bot.exchange import testnet_adapter_status_to_dict as adapter_status_
 from trade_bot.paper_trading.models import OrderSide, OrderType
 
 
-async def test_binance_spot_testnet_adapter_is_hard_disabled() -> None:
+async def test_binance_spot_testnet_adapter_defaults_to_disabled_report_only() -> None:
     adapter = BinanceSpotTestnetAdapter()
 
     assert adapter.network_client is None
@@ -51,6 +51,17 @@ async def test_binance_spot_testnet_adapter_is_hard_disabled() -> None:
     assert adapter.status.client_boundary["client_enabled"] is False
     assert adapter.status.client_boundary["network_client_instantiated"] is False
     assert adapter.status.client_boundary["credential_values_used"] is False
+
+
+def test_binance_spot_testnet_adapter_status_reflects_explicit_settings() -> None:
+    adapter = BinanceSpotTestnetAdapter(
+        TestnetAdapterSettings(adapter_enabled=True, runtime_exchange_enabled=True)
+    )
+
+    assert adapter.status.adapter_enabled is True
+    assert adapter.status.runtime_exchange_enabled is True
+    assert adapter.status.network_client_instantiated is False
+    assert adapter.status.credential_values_used is False
 
 
 @pytest.mark.parametrize(
@@ -82,7 +93,7 @@ async def test_binance_spot_testnet_adapter_operations_fail_closed(
     assert exc_info.value.operation == operation
     assert exc_info.value.code == "testnet_adapter_disabled"
     assert str(exc_info.value) == (
-        "Binance spot testnet adapter is hard-disabled in Phase 19; "
+        "Binance spot testnet adapter is report-only; "
         f"operation '{operation}' is not available."
     )
     assert adapter.network_client is None
@@ -93,6 +104,8 @@ def test_readiness_true_does_not_enable_adapter_or_use_credentials() -> None:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
     )
     adapter = BinanceSpotTestnetAdapter(settings.testnet_adapter)
 
@@ -292,6 +305,8 @@ def test_testnet_client_boundary_factory_fails_closed_without_network_or_credent
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
     )
     report = build_testnet_client_capability_report(settings.testnet_adapter)
 

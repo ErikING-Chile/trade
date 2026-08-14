@@ -5987,6 +5987,31 @@ def test_testnet_readiness_rejects_live_or_unsafe_credential_shapes() -> None:
     assert any("Credential placeholders" in item for item in whitespace_report.failed)
 
 
+def test_testnet_readiness_reports_runtime_exchange_enabled_when_execution_gate_on() -> None:
+    enabled = evaluate_testnet_readiness(
+        Settings(
+            execution_mode="testnet",
+            binance_api_key="placeholder-key",
+            binance_api_secret="placeholder-secret",
+            testnet_execution={"enabled": True},
+        ),
+        approved_criteria=REQUIRED_HUMAN_APPROVALS,
+        approved_artifact_digests={"a" * 64},
+    )
+    default = evaluate_testnet_readiness(
+        Settings(
+            execution_mode="testnet",
+            binance_api_key="placeholder-key",
+            binance_api_secret="placeholder-secret",
+        )
+    )
+
+    assert enabled.ready is True
+    assert enabled.runtime_exchange_enabled is True
+    assert enabled.report_only is True
+    assert default.runtime_exchange_enabled is False
+
+
 def test_pre_testnet_package_requires_quality_runs_and_human_approvals(tmp_path: Path) -> None:
     runs = LocalRunRecordRepository(tmp_path / "runs.json")
     import_run = runs.start_run(

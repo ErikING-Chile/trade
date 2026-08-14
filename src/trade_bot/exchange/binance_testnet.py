@@ -56,7 +56,7 @@ class DisabledExchangeOperation(RuntimeError):
         self.operation = operation
         self.code = DISABLED_OPERATION_CODE
         super().__init__(
-            "Binance spot testnet adapter is hard-disabled in Phase 19; "
+            "Binance spot testnet adapter is report-only; "
             f"operation '{operation}' is not available."
         )
 
@@ -237,8 +237,8 @@ class BinanceSpotTestnetAdapter:
             status="disabled",
             blocked_operations=TESTNET_ADAPTER_BLOCKED_OPERATIONS,
             reason=(
-                "Contract validation and dry-run signing design only: exchange I/O is unavailable "
-                "until a future phase explicitly enables it."
+                "Contract validation and dry-run signing design only: exchange I/O is "
+                "unavailable and the adapter remains report-only by design (D3)."
             ),
         )
 
