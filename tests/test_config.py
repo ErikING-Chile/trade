@@ -35,18 +35,64 @@ def test_binance_values_are_safe_placeholders() -> None:
     assert settings.binance_base_url == "https://testnet.binance.vision"
 
 
-def test_testnet_adapter_settings_are_hard_disabled() -> None:
+def test_testnet_adapter_settings_default_to_disabled_but_are_settable() -> None:
     settings = Settings()
 
     assert settings.testnet_adapter.adapter_name == "binance_spot_testnet"
     assert settings.testnet_adapter.adapter_enabled is False
     assert settings.testnet_adapter.runtime_exchange_enabled is False
 
-    with pytest.raises(ValidationError):
-        Settings(testnet_adapter={"adapter_enabled": True})
+    enabled = Settings(
+        testnet_adapter={"adapter_enabled": True, "runtime_exchange_enabled": True}
+    )
 
+    assert enabled.testnet_adapter.adapter_enabled is True
+    assert enabled.testnet_adapter.runtime_exchange_enabled is True
+
+
+def test_testnet_execution_settings_default_to_disabled() -> None:
+    from trade_bot.core.config import TestnetExecutionSettings
+
+    standalone = TestnetExecutionSettings()
+
+    assert standalone.enabled is False
+    assert Settings().testnet_execution.enabled is False
+
+
+def test_testnet_execution_enablement_requires_testnet_mode_and_bounded_url() -> None:
     with pytest.raises(ValidationError):
-        Settings(testnet_adapter={"runtime_exchange_enabled": True})
+        Settings(testnet_execution={"enabled": True})
+
+    enabled = Settings(execution_mode="testnet", testnet_execution={"enabled": True})
+
+    assert enabled.testnet_execution.enabled is True
+    assert enabled.binance_base_url == "https://testnet.binance.vision"
+
+
+def test_testnet_credentials_default_to_empty_and_are_repr_hidden() -> None:
+    settings = Settings()
+
+    assert settings.testnet_api_key == ""
+    assert settings.testnet_api_secret == ""
+
+    hidden = Settings(
+        testnet_api_key="sensitive-testnet-key-value",
+        testnet_api_secret="sensitive-testnet-secret-value",
+    )
+    assert "sensitive-testnet-key-value" not in repr(hidden)
+    assert "sensitive-testnet-secret-value" not in repr(hidden)
+
+
+def test_testnet_credentials_env_override_uses_binance_testnet_env_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BINANCE_TESTNET_API_KEY", "env-testnet-key-value")
+    monkeypatch.setenv("BINANCE_TESTNET_API_SECRET", "env-testnet-secret-value")
+
+    settings = Settings()
+
+    assert settings.testnet_api_key == "env-testnet-key-value"
+    assert settings.testnet_api_secret == "env-testnet-secret-value"
 
 
 def test_read_only_connectivity_runtime_defaults_include_exchange_info(

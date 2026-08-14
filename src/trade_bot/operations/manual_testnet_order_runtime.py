@@ -204,8 +204,15 @@ class ManualTestnetOrderRuntimeError(RuntimeError):
 
 
 class ManualTestnetOrderSigningError(ValueError):
-    def __init__(self, message: str, *, audit_metadata: dict[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        audit_metadata: dict[str, object] | None = None,
+        credential_values_used: bool = False,
+    ) -> None:
         self.audit_metadata = audit_metadata
+        self.credential_values_used = credential_values_used
         super().__init__(message)
 
 
@@ -945,7 +952,7 @@ async def place_manual_limit_buy_order(
                 started_at=started_at,
                 completed_at=completed_at,
                 duration_ms=_duration_ms(started_at, completed_at),
-                credential_values_used=True,
+                credential_values_used=exc.credential_values_used,
                 signing_used=False,
                 response_metadata=_merge_audit_metadata(
                     exc.audit_metadata,
@@ -2019,11 +2026,12 @@ async def _build_signed_request_url(
     params: list[tuple[str, str]],
     server_time_transport: ServerTimeTransport | None = None,
 ) -> tuple[str, dict[str, str]]:
-    api_key = settings.binance_api_key
-    api_secret = settings.binance_api_secret
+    api_key = settings.testnet_api_key
+    api_secret = settings.testnet_api_secret
     if not api_key or not api_secret:
         raise ManualTestnetOrderSigningError(
-            "Manual testnet LIMIT BUY requires both API key and secret"
+            "Manual testnet LIMIT BUY requires both BINANCE_TESTNET_API_KEY and "
+            "BINANCE_TESTNET_API_SECRET"
         )
     if not api_key.isascii() or not api_secret.isascii():
         raise ManualTestnetOrderSigningError(
@@ -2042,6 +2050,7 @@ async def _build_signed_request_url(
         raise ManualTestnetOrderSigningError(
             str(exc),
             audit_metadata=exc.audit_metadata(),
+            credential_values_used=True,
         ) from exc
     normalized_params = [
         (key, signed_timestamp.timestamp_ms if key == "timestamp" else value)
@@ -2571,12 +2580,12 @@ async def _run_lookup_operation(
                 settings=settings,
                 operation=operation,
                 status=ManualTestnetOrderAttemptStatus.SIGNING_ERROR,
-                reason=f"{_status_phrase(operation)} signing failed closed",
+                reason=str(exc),
                 pause_state=gate_state.pause_state,
                 started_at=started_at,
                 completed_at=completed_at,
                 duration_ms=_duration_ms(started_at, completed_at),
-                credential_values_used=True,
+                credential_values_used=exc.credential_values_used,
                 signing_used=False,
                 response_metadata=exc.audit_metadata,
                 recovery_mode_active=recovery_mode_active,

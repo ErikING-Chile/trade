@@ -71,6 +71,8 @@ def _settings(**autopilot: object) -> Settings:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         # Regression baseline: 1h setup / 4h context (TFS-09).
         trading={"setup_timeframe": "1h"},
         market_data_runtime={
@@ -276,6 +278,8 @@ def _four_hour_mode_settings() -> Settings:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         trading={"setup_timeframe": "4h"},
         market_data_runtime={
             "enabled": True,
@@ -296,6 +300,8 @@ def _five_minute_mode_settings() -> Settings:
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         trading={"setup_timeframe": "5m"},
         market_data_runtime={
             "enabled": True,

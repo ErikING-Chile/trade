@@ -3185,8 +3185,10 @@ async def test_manual_testnet_order_place_success_returns_sanitized_shape(tmp_pa
     approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
     settings = Settings(
         execution_mode="testnet",
-        binance_api_key="placeholder-key",
-        binance_api_secret="placeholder-secret",
+        binance_api_key="binance-key-must-not-be-used",
+        binance_api_secret="binance-secret-must-not-be-used",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={
             "enabled": True,
             "timeout_seconds": 1.0,
@@ -3289,6 +3291,8 @@ async def test_manual_testnet_order_place_fail_closed_http_and_auth(
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     request = ManualLimitBuyOrderRequest(
@@ -3348,6 +3352,8 @@ async def test_manual_testnet_order_place_surfaces_bounded_filter_failure_diagno
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     request = ManualLimitBuyOrderRequest(
@@ -3407,6 +3413,8 @@ async def test_manual_testnet_order_place_fail_closed_network_timeout_and_signin
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     request = ManualLimitBuyOrderRequest(
@@ -3494,12 +3502,116 @@ async def test_manual_testnet_order_place_fail_closed_network_timeout_and_signin
     assert latest_signing.status is ManualTestnetOrderAttemptStatus.SIGNING_ERROR
 
 
+async def test_manual_testnet_order_place_fails_closed_without_testnet_credentials(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    request = ManualLimitBuyOrderRequest(
+        symbol="BTCUSDT",
+        side="BUY",
+        order_type="LIMIT",
+        quantity="0.00100000",
+        price="25000.00",
+    )
+    transport_called = False
+
+    async def transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        del url, headers, timeout_seconds
+        nonlocal transport_called
+        transport_called = True
+        raise AssertionError("transport must never be called without credentials")
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await place_manual_limit_buy_order(
+            settings,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            transport=transport,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert transport_called is False
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is ManualTestnetOrderAttemptStatus.SIGNING_ERROR
+    assert latest.credential_values_used is False
+    assert latest.signing_used is False
+    audit_text = json.dumps(manual_testnet_order_audit_record_to_dict(latest)).lower()
+    assert "signature=" not in audit_text
+
+
+async def test_manual_testnet_order_place_fails_closed_on_malformed_testnet_credentials(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="key-with whitespace",
+        testnet_api_secret="secret-with whitespace",
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    request = ManualLimitBuyOrderRequest(
+        symbol="BTCUSDT",
+        side="BUY",
+        order_type="LIMIT",
+        quantity="0.00100000",
+        price="25000.00",
+    )
+    transport_called = False
+
+    async def transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        del url, headers, timeout_seconds
+        nonlocal transport_called
+        transport_called = True
+        raise AssertionError("transport must never be called with malformed credentials")
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await place_manual_limit_buy_order(
+            settings,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            transport=transport,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert transport_called is False
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is ManualTestnetOrderAttemptStatus.SIGNING_ERROR
+    assert latest.credential_values_used is False
+    audit_text = json.dumps(manual_testnet_order_audit_record_to_dict(latest)).lower()
+    assert "key-with whitespace" not in audit_text
+    assert "secret-with whitespace" not in audit_text
+
+
 async def test_manual_testnet_order_audit_metadata_stays_bounded(tmp_path: Path) -> None:
     approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
     settings = Settings(
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     request = ManualLimitBuyOrderRequest(
@@ -3731,6 +3843,8 @@ async def test_manual_open_orders_fails_closed_when_time_sync_fails(tmp_path: Pa
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport_called = False
@@ -3777,6 +3891,8 @@ async def test_manual_order_status_fails_closed_when_time_sync_fails(tmp_path: P
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport_called = False
@@ -3824,6 +3940,8 @@ async def test_manual_order_cancel_fails_closed_when_time_sync_fails(tmp_path: P
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     transport_called = False
@@ -4034,6 +4152,8 @@ async def test_manual_testnet_order_operations_use_resolved_timestamp_in_signed_
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     from trade_bot.operations import manual_testnet_order_runtime as runtime_module
@@ -4123,6 +4243,8 @@ async def test_manual_testnet_order_place_preserves_typed_failures_when_audit_pe
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={
             "enabled": scenario != "blocked",
             "timeout_seconds": 1.0,
@@ -4507,6 +4629,8 @@ async def test_manual_testnet_order_status_success_is_sanitized(tmp_path: Path) 
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -4568,6 +4692,8 @@ async def test_manual_testnet_open_orders_list_stays_bounded_to_btcusdt(tmp_path
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -4664,6 +4790,8 @@ async def test_manual_testnet_order_status_preserves_http_failures(
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -4699,6 +4827,8 @@ async def test_manual_testnet_order_cancel_handles_timeout_network_and_success(
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
 
@@ -4876,6 +5006,8 @@ async def test_manual_testnet_lifecycle_recovery_operations_are_allowed_during_p
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
     )
     _runner, lookup, success_response = transport_factory()
@@ -4988,6 +5120,8 @@ async def test_manual_testnet_lifecycle_failure_does_not_rate_limit_immediate_re
         execution_mode="testnet",
         binance_api_key="placeholder-key",
         binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
         manual_testnet_order_runtime={
             "enabled": True,
             "timeout_seconds": 1.0,

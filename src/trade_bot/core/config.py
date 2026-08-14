@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from trade_bot.core.timeframes import TRADING_TIMEFRAME_MODES, TimeframeMode
@@ -260,13 +260,16 @@ class TestnetAdapterSettings(BaseModel):
     adapter_enabled: bool = False
     runtime_exchange_enabled: bool = False
 
-    @field_validator("adapter_enabled", "runtime_exchange_enabled")
-    @classmethod
-    def validate_hard_disabled(cls, value: bool) -> bool:
-        if value:
-            msg = "testnet adapter runtime settings are hard-disabled in Phase 19"
-            raise ValueError(msg)
-        return value
+
+class TestnetExecutionSettings(BaseModel):
+    """Single enablement gate for real testnet order execution and reports (D1).
+
+    Defaults to ``enabled=False``, preserving today's hard-disabled behavior.
+    Enabling is only valid when the whole Settings object runs in testnet mode
+    against the exact bounded spot testnet base URL (checked by Settings).
+    """
+
+    enabled: bool = False
 
 
 class ReadOnlyConnectivityRuntimeSettings(BaseModel):
@@ -622,6 +625,16 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://localhost:5432/trade_bot"
     binance_api_key: str = Field(default="", repr=False)
     binance_api_secret: str = Field(default="", repr=False)
+    testnet_api_key: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("BINANCE_TESTNET_API_KEY", "testnet_api_key"),
+    )
+    testnet_api_secret: str = Field(
+        default="",
+        repr=False,
+        validation_alias=AliasChoices("BINANCE_TESTNET_API_SECRET", "testnet_api_secret"),
+    )
     binance_base_url: str = BINANCE_SPOT_TESTNET_BASE_URL
     operator_token: str = Field(default="", repr=False)
     run_records_file: str = "data/run_records.json"
@@ -645,6 +658,7 @@ class Settings(BaseSettings):
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
     paper_trading: PaperTradingSettings = Field(default_factory=PaperTradingSettings)
     testnet_adapter: TestnetAdapterSettings = Field(default_factory=TestnetAdapterSettings)
+    testnet_execution: TestnetExecutionSettings = Field(default_factory=TestnetExecutionSettings)
     read_only_connectivity_runtime: ReadOnlyConnectivityRuntimeSettings = Field(
         default_factory=ReadOnlyConnectivityRuntimeSettings
     )
@@ -733,6 +747,25 @@ class Settings(BaseSettings):
             msg = (
                 "market data runtime available_operations must equal the active mode "
                 f"pair {mode.setup_operation!r}/{mode.context_operation!r}"
+            )
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def validate_testnet_execution_enablement(self) -> Settings:
+        """Gate testnet execution enablement (D1): testnet mode + bounded base URL."""
+        if not self.testnet_execution.enabled:
+            return self
+        if self.execution_mode != "testnet":
+            msg = (
+                "testnet_execution.enabled requires EXECUTION_MODE=testnet before "
+                "real testnet order execution is allowed"
+            )
+            raise ValueError(msg)
+        if self.binance_base_url != BINANCE_SPOT_TESTNET_BASE_URL:
+            msg = (
+                "testnet_execution.enabled requires the exact bounded Binance spot "
+                "testnet base URL"
             )
             raise ValueError(msg)
         return self
