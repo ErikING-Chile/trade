@@ -75,6 +75,7 @@ MANUAL_TESTNET_ORDER_TYPE = "LIMIT"
 MANUAL_TESTNET_ORDER_TIME_IN_FORCE = "GTC"
 MANUAL_TESTNET_ORDER_MAX_QUANTITY = Decimal("0.01000000")
 MANUAL_TESTNET_ORDER_MAX_PRICE = Decimal("1000000.00")
+MANUAL_TESTNET_ORDER_MAX_NOTIONAL = Decimal("25.00")
 CLIENT_ORDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,36}$")
 _FILTER_FAILURE_PATTERN = re.compile(r"Filter failure:\s*([A-Z_]+)", re.IGNORECASE)
 _SENSITIVE_DIAGNOSTIC_TEXT_PATTERN = re.compile(
@@ -2146,6 +2147,11 @@ def _validate_request(request: ManualLimitBuyOrderRequest) -> str | None:
     )
     if price_error is not None:
         return price_error
+    if Decimal(request.quantity) * Decimal(request.price) > MANUAL_TESTNET_ORDER_MAX_NOTIONAL:
+        return (
+            "Manual testnet order notional (quantity x price) must not exceed "
+            f"{MANUAL_TESTNET_ORDER_MAX_NOTIONAL} USDT"
+        )
     if request.client_order_id is not None and not CLIENT_ORDER_ID_PATTERN.fullmatch(
         request.client_order_id
     ):

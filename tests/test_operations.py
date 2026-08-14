@@ -3404,6 +3404,61 @@ async def test_manual_testnet_order_place_surfaces_bounded_filter_failure_diagno
     assert latest.response_metadata == exc_info.value.exchange_diagnostic
 
 
+async def test_manual_testnet_order_place_rejects_notional_over_bound_before_signing(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    request = ManualLimitBuyOrderRequest(
+        symbol="BTCUSDT",
+        side="BUY",
+        order_type="LIMIT",
+        quantity="0.00100000",
+        price="30000.00",
+    )
+
+    async def should_never_be_called(
+        url: str,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+    ) -> httpx.Response:
+        del url, headers, timeout_seconds
+        raise AssertionError("transport must not be reached for over-bound notional")
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await place_manual_limit_buy_order(
+            settings,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            transport=should_never_be_called,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert str(exc_info.value) == (
+        "Manual testnet order notional (quantity x price) must not exceed 25.00 USDT"
+    )
+    latest = audits.latest_record()
+    assert latest is not None
+    assert latest.status is ManualTestnetOrderAttemptStatus.BLOCKED
+    assert latest.reason == (
+        "Manual testnet order notional (quantity x price) must not exceed 25.00 USDT"
+    )
+    assert latest.credential_values_used is False
+    assert latest.signing_used is False
+    assert latest.response_metadata is None
+
+
 async def test_manual_testnet_order_place_fail_closed_network_timeout_and_signing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
