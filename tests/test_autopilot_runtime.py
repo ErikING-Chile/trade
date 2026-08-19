@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -58,6 +59,7 @@ from trade_bot.operations.strategy_signal_runtime import StrategySignalEvaluatio
 
 AUTOPILOT_ORDER_ENDPOINT_PATH = "/api/v3/order"
 FAKE_KLINES_INTERVAL_SECONDS = 3600
+KlinesTransport = Callable[[str, float], Awaitable[httpx.Response]]
 
 
 def _settings(**autopilot: object) -> Settings:
@@ -140,7 +142,7 @@ def _build_runtime(
     tmp_path: Path,
     *,
     settings: Settings | None = None,
-    klines_transport: FakeKlinesTransport | None = None,
+    klines_transport: KlinesTransport | None = None,
     order_transport: FakeOrderTransport | None = None,
     order_status_transport: FakeOrderStatusTransport | None = None,
     account_transport: FakeAccountTransport | None = None,
@@ -200,9 +202,7 @@ def _order_audits(repos: dict[str, Any]) -> list[Any]:
 
 
 def _sell_order_audits(repos: dict[str, Any]) -> list[Any]:
-    return [
-        record for record in repos["audits"].list_records() if record.operation == "order_sell"
-    ]
+    return [record for record in repos["audits"].list_records() if record.operation == "order_sell"]
 
 
 def _klines_with_last_close(close: str = "1000.00") -> FakeKlinesTransport:
@@ -225,6 +225,52 @@ def _account_with_free_btc(free_btc: str) -> FakeAccountTransport:
             "updateTime": FAKE_KLINES_BASE_OPEN_MS,
         }
     )
+
+
+def _require_order_transport(repos: dict[str, Any]) -> FakeOrderTransport:
+    transport = repos["order_transport"]
+    assert isinstance(transport, FakeOrderTransport)
+    return transport
+
+
+def _require_storage_status(storage: Mapping[str, object] | None) -> Mapping[str, object]:
+    assert storage is not None
+    return storage
+
+
+def _last_klines_close_value(klines_transport: FakeKlinesTransport) -> str:
+    payload = klines_transport.payload
+    assert isinstance(payload, list)
+    assert payload
+    last_row = payload[-1]
+    assert isinstance(last_row, list)
+    close = last_row[4]
+    assert isinstance(close, str)
+    return close
+
+
+def _latest_autopilot_audit(audits: LocalAutopilotAuditRepository) -> AutopilotAuditRecord:
+    latest = audits.latest_record()
+    assert latest is not None
+    return latest
+
+
+def test_require_order_transport_returns_fake_transport() -> None:
+    transport = FakeOrderTransport()
+
+    assert _require_order_transport({"order_transport": transport}) is transport
+
+
+def test_require_storage_status_preserves_mapping() -> None:
+    status = {"degraded": True}
+
+    assert _require_storage_status(status) is status
+
+
+def test_last_klines_close_value_reads_close_string() -> None:
+    transport = FakeKlinesTransport(payload=[[0, 0, 0, 0, "123.45", 0, 0, 0, 0, 0, 0, 0]])
+
+    assert _last_klines_close_value(transport) == "123.45"
 
 
 async def test_start_creates_unique_run_id_and_second_start_is_rejected(tmp_path: Path) -> None:
@@ -388,9 +434,7 @@ async def test_1d_context_close_never_gates_in_4h_mode(tmp_path: Path) -> None:
         tmp_path, settings=_four_hour_mode_settings(), klines_transport=transport
     )
     # Boundary after the last closed daily candle (base + 301 * 86400s).
-    now = datetime.fromtimestamp(
-        (FAKE_KLINES_BASE_OPEN_MS + 301 * 86400 * 1000) / 1000, tz=UTC
-    )
+    now = datetime.fromtimestamp((FAKE_KLINES_BASE_OPEN_MS + 301 * 86400 * 1000) / 1000, tz=UTC)
 
     first = await runtime.run_cycle(now=now)
     assert first.status is AutopilotAttemptStatus.CYCLE_COMPLETED
@@ -424,11 +468,7 @@ async def test_5m_mode_evaluates_twelve_times_per_hour(tmp_path: Path) -> None:
         evaluated += 1
 
     assert evaluated == 12
-    setup_fetches = [
-        call
-        for call in repos["klines_transport"].calls
-        if "interval=5m" in call
-    ]
+    setup_fetches = [call for call in repos["klines_transport"].calls if "interval=5m" in call]
     assert len(setup_fetches) == 12
 
 
@@ -445,7 +485,7 @@ async def test_cycle_completes_without_order_when_no_signal(tmp_path: Path) -> N
 
 async def test_cycle_places_buy_order_sized_from_free_usdt(tmp_path: Path) -> None:
     runtime, repos = _started_runtime(tmp_path, evaluate=_evaluate_fn())
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -489,7 +529,7 @@ async def test_cycle_audits_insufficient_funds_and_skips_placement(tmp_path: Pat
         account_transport=account_transport,
         evaluate=_evaluate_fn(),
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -505,9 +545,7 @@ def test_size_autopilot_buy_quantity_respects_free_notional_and_qty_caps() -> No
     assert size_autopilot_buy_quantity(Decimal("500000"), Decimal("1000.00")) == Decimal(
         "0.01000000"
     )
-    assert size_autopilot_buy_quantity(Decimal("10"), Decimal("100000.00")) == Decimal(
-        "0.00010000"
-    )
+    assert size_autopilot_buy_quantity(Decimal("10"), Decimal("100000.00")) == Decimal("0.00010000")
     assert size_autopilot_buy_quantity(Decimal("0"), Decimal("100000.00")) == Decimal("0")
 
 
@@ -815,7 +853,7 @@ async def test_place_autopilot_order_blocks_outside_testnet(tmp_path: Path) -> N
 
     assert exc_info.value.status_code == 403
     assert "EXECUTION_MODE=testnet" in str(exc_info.value)
-    assert audits.latest_record().status is AutopilotAttemptStatus.BLOCKED
+    assert _latest_autopilot_audit(audits).status is AutopilotAttemptStatus.BLOCKED
 
 
 async def test_place_autopilot_order_blocks_backtest_mode(tmp_path: Path) -> None:
@@ -840,7 +878,7 @@ async def test_place_autopilot_order_blocks_backtest_mode(tmp_path: Path) -> Non
     assert exc_info.value.status_code == 403
     assert "EXECUTION_MODE=testnet" in str(exc_info.value)
     assert transport.calls == []
-    assert audits.latest_record().status is AutopilotAttemptStatus.BLOCKED
+    assert _latest_autopilot_audit(audits).status is AutopilotAttemptStatus.BLOCKED
 
 
 async def test_place_autopilot_order_blocks_paper_mode_on_sell_path(tmp_path: Path) -> None:
@@ -865,7 +903,7 @@ async def test_place_autopilot_order_blocks_paper_mode_on_sell_path(tmp_path: Pa
     assert exc_info.value.status_code == 403
     assert "EXECUTION_MODE=testnet" in str(exc_info.value)
     assert transport.calls == []
-    assert audits.latest_record().status is AutopilotAttemptStatus.BLOCKED
+    assert _latest_autopilot_audit(audits).status is AutopilotAttemptStatus.BLOCKED
 
 
 async def test_place_autopilot_order_success_is_audited_and_sanitized(tmp_path: Path) -> None:
@@ -888,9 +926,10 @@ async def test_place_autopilot_order_success_is_audited_and_sanitized(tmp_path: 
     assert "side=BUY" in transport.calls[0][0]
     assert "type=LIMIT" in transport.calls[0][0]
     assert "timeInForce=GTC" in transport.calls[0][0]
-    assert audits.latest_record().automated_placement is True
+    latest = _latest_autopilot_audit(audits)
+    assert latest.automated_placement is True
     audit_text = json.dumps(
-        audits.latest_record().__dict__,
+        latest.__dict__,
         default=str,
     ).lower()
     assert "placeholder-key" not in audit_text
@@ -902,10 +941,9 @@ def test_autopilot_audit_repository_degrades_gracefully_on_corrupt_store(tmp_pat
     audit_path.write_text("{not-jsonl\n", encoding="utf-8")
 
     repository = LocalAutopilotAuditRepository(audit_path)
-    storage = repository.storage_status()
+    storage = _require_storage_status(repository.storage_status())
 
     assert repository.list_records() == ()
-    assert storage is not None
     assert storage["degraded"] is True
     assert storage["recovery_required"] is True
     assert storage["recovery_kind"] == "corrupt_store"
@@ -921,9 +959,7 @@ def test_autopilot_settings_defaults_and_validation() -> None:
     assert defaults.poll_interval_seconds == 60.0
     assert defaults.candle_interval == "5m"
     # D3: an explicit legacy candle_interval derives the mode instead of failing.
-    derived = Settings(
-        execution_mode="testnet", autopilot={"candle_interval": "4h"}
-    ).trading_mode
+    derived = Settings(execution_mode="testnet", autopilot={"candle_interval": "4h"}).trading_mode
     assert derived.setup_timeframe == "4h"
     with pytest.raises(ValidationError):
         Settings(execution_mode="testnet", autopilot={"candle_interval": "15m"})
@@ -951,8 +987,9 @@ async def test_place_autopilot_order_http_error_is_audited_fail_closed(tmp_path:
         )
 
     assert exc_info.value.status_code == 502
-    assert audits.latest_record().status is AutopilotAttemptStatus.HTTP_ERROR
-    assert audits.latest_record().automated_placement is True
+    latest = _latest_autopilot_audit(audits)
+    assert latest.status is AutopilotAttemptStatus.HTTP_ERROR
+    assert latest.automated_placement is True
 
 
 # --- Slice S3: automated SELL (T18 AP-4, T19 AP-8) ---
@@ -992,7 +1029,7 @@ async def test_cycle_places_sell_order_on_stop_hit_with_loss_accounting(
             ),
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1041,7 +1078,7 @@ async def test_cycle_audits_sell_skip_when_free_btc_zero(tmp_path: Path) -> None
             open_position=position,
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1049,8 +1086,7 @@ async def test_cycle_audits_sell_skip_when_free_btc_zero(tmp_path: Path) -> None
     assert result.exit_skipped is True
     assert result.order_result is None
     assert order_transport.calls == []
-    latest = repos["audits"].latest_record()
-    assert latest is not None
+    latest = _latest_autopilot_audit(repos["audits"])
     assert latest.status is AutopilotAttemptStatus.EXIT_SKIPPED
     assert "free BTC" in latest.reason
     state = repos["state_repo"].get_state()
@@ -1080,7 +1116,7 @@ async def test_cycle_places_sell_order_on_target_hit_and_resets_losses(
             ),
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1097,7 +1133,7 @@ async def test_cycle_places_sell_order_on_target_hit_and_resets_losses(
 
 async def test_cycle_keeps_open_position_when_exit_not_triggered(tmp_path: Path) -> None:
     klines_transport = FakeKlinesTransport()
-    last_close = Decimal(str(klines_transport.payload[-1][4]))
+    last_close = Decimal(_last_klines_close_value(klines_transport))
     runtime, repos = _started_runtime(
         tmp_path,
         klines_transport=klines_transport,
@@ -1115,7 +1151,7 @@ async def test_cycle_keeps_open_position_when_exit_not_triggered(tmp_path: Path)
             open_position=position,
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1213,8 +1249,7 @@ async def test_place_autopilot_order_sell_operation_and_caps(tmp_path: Path) -> 
     assert "side=SELL" in transport.calls[0][0]
     assert "type=LIMIT" in transport.calls[0][0]
     assert "timeInForce=GTC" in transport.calls[0][0]
-    latest = audits.latest_record()
-    assert latest is not None
+    latest = _latest_autopilot_audit(audits)
     assert latest.operation == "order_sell"
     assert latest.automated_placement is True
 
@@ -1232,8 +1267,9 @@ async def test_place_autopilot_order_sell_operation_and_caps(tmp_path: Path) -> 
 
     assert exc_info.value.status_code == 422
     assert "exceeds the canary maximum" in str(exc_info.value)
-    assert audits.latest_record().operation == "order_sell"
-    assert audits.latest_record().status is AutopilotAttemptStatus.REJECTED
+    latest = _latest_autopilot_audit(audits)
+    assert latest.operation == "order_sell"
+    assert latest.status is AutopilotAttemptStatus.REJECTED
     assert len(transport.calls) == 1
 
 
@@ -1306,9 +1342,7 @@ def test_autopilot_settings_allowlist_accepts_buy_and_sell_operations() -> None:
 
     settings = Settings(
         execution_mode="testnet",
-        autopilot={
-            "available_operations": ("autopilot_order_place", "autopilot_order_sell")
-        },
+        autopilot={"available_operations": ("autopilot_order_place", "autopilot_order_sell")},
     )
 
     assert settings.autopilot.available_operations == (
@@ -1322,9 +1356,7 @@ async def test_place_autopilot_order_blocks_non_testnet_base_url(tmp_path: Path)
     approvals, artifact_reviews, runs, pause, _ = _seed_phase_39_repositories(tmp_path)
     audits = LocalAutopilotAuditRepository(tmp_path / "autopilot_audit.jsonl")
     transport = FakeOrderTransport()
-    settings = _settings().model_copy(
-        update={"binance_base_url": "https://api.binance.com"}
-    )
+    settings = _settings().model_copy(update={"binance_base_url": "https://api.binance.com"})
 
     with pytest.raises(AutopilotRuntimeError) as exc_info:
         await place_autopilot_order(
@@ -1341,8 +1373,7 @@ async def test_place_autopilot_order_blocks_non_testnet_base_url(tmp_path: Path)
     assert exc_info.value.status_code == 403
     assert "exact bounded Binance spot testnet base URL" in str(exc_info.value)
     assert transport.calls == []
-    latest = audits.latest_record()
-    assert latest is not None
+    latest = _latest_autopilot_audit(audits)
     assert latest.status is AutopilotAttemptStatus.BLOCKED
     assert latest.automated_placement is True
 
@@ -1354,9 +1385,7 @@ async def test_place_autopilot_order_blocks_seed_live_base_url_on_sell_path(
     approvals, artifact_reviews, runs, pause, _ = _seed_phase_39_repositories(tmp_path)
     audits = LocalAutopilotAuditRepository(tmp_path / "autopilot_audit.jsonl")
     transport = FakeOrderTransport()
-    settings = _settings().model_copy(
-        update={"binance_base_url": "https://api.binance.com"}
-    )
+    settings = _settings().model_copy(update={"binance_base_url": "https://api.binance.com"})
 
     with pytest.raises(AutopilotRuntimeError) as exc_info:
         await place_autopilot_order(
@@ -1373,7 +1402,7 @@ async def test_place_autopilot_order_blocks_seed_live_base_url_on_sell_path(
     assert exc_info.value.status_code == 403
     assert "exact bounded Binance spot testnet base URL" in str(exc_info.value)
     assert transport.calls == []
-    assert audits.latest_record().status is AutopilotAttemptStatus.BLOCKED
+    assert _latest_autopilot_audit(audits).status is AutopilotAttemptStatus.BLOCKED
 
 
 def _test_audit_record(*, audit_id: str) -> AutopilotAuditRecord:
@@ -1408,7 +1437,7 @@ def test_autopilot_audit_store_fails_closed_when_quarantine_is_blocked(
     monkeypatch.setattr(Path, "replace", _deny_quarantine)
 
     repository = LocalAutopilotAuditRepository(audit_path)
-    storage = repository.storage_status()
+    storage = _require_storage_status(repository.storage_status())
     assert storage["degraded"] is True
     assert storage["recovery_required"] is True
     assert "could not be quarantined" in str(storage["reason"])
@@ -1419,7 +1448,7 @@ def test_autopilot_audit_store_fails_closed_when_quarantine_is_blocked(
     assert returned.audit_id == "audit-blocked-2"
     ids = {record.audit_id for record in repository.list_records()}
     assert {"audit-blocked-1", "audit-blocked-2"} <= ids
-    storage = repository.storage_status()
+    storage = _require_storage_status(repository.storage_status())
     assert storage["degraded"] is True
     assert storage["recovery_required"] is True
     assert storage["fallback_sink_path"] is not None
@@ -1449,7 +1478,7 @@ def test_autopilot_audit_fallback_sink_recovers_records_across_reload(
     ids = {record.audit_id for record in reloaded.list_records()}
 
     assert "audit-recovered-1" in ids
-    assert reloaded.storage_status()["recovery_required"] is True
+    assert _require_storage_status(reloaded.storage_status())["recovery_required"] is True
 
 
 # --- Correction U1: shared control plane + loop state (RES-001, RES-002, REL-001) ---
@@ -1465,8 +1494,7 @@ def test_start_is_rejected_when_autopilot_enablement_is_disabled(tmp_path: Path)
 
     assert exc_info.value.status_code == 403
     assert "enablement is disabled" in str(exc_info.value)
-    latest = repos["audits"].latest_record()
-    assert latest is not None
+    latest = _latest_autopilot_audit(repos["audits"])
     assert latest.status is AutopilotAttemptStatus.BLOCKED
     assert latest.operation == "start"
 
@@ -1527,9 +1555,7 @@ def test_autopilot_state_repository_get_state_re_reads_the_state_file(tmp_path: 
     loop_repo = LocalAutopilotStateRepository(path)
     endpoint_repo = LocalAutopilotStateRepository(path)
 
-    endpoint_repo.save(
-        AutopilotState(run_id="run-ext", status=AutopilotRunStatus.RUNNING)
-    )
+    endpoint_repo.save(AutopilotState(run_id="run-ext", status=AutopilotRunStatus.RUNNING))
 
     observed = loop_repo.get_state()
     assert observed.status is AutopilotRunStatus.RUNNING
@@ -1665,7 +1691,7 @@ async def test_pending_order_reconciliation_opens_position_when_filled(
             pending_order=position_pending,
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1699,7 +1725,7 @@ async def test_pending_order_blocks_new_buy_until_filled_or_canceled(
             pending_order=_pending_order(),
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1728,7 +1754,7 @@ async def test_terminal_pending_order_is_dropped_and_buy_is_retried(
             pending_order=_pending_order(),
         )
     )
-    order_transport = repos["order_transport"] if "order_transport" in repos else None
+    order_transport = _require_order_transport(repos)
 
     result = await runtime.run_cycle(now=_now_after_last_candle())
 
@@ -1783,4 +1809,3 @@ def test_two_market_data_audit_repositories_over_one_file_do_not_clobber(
         "audit-4h",
         "audit-1h",
     }
-

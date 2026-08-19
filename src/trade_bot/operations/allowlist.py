@@ -66,7 +66,7 @@ class LocalManualTestnetOrderAllowlistRepository:
             try:
                 payload = json.loads(self.path.read_text(encoding="utf-8"))
                 self._entries = [allowlist_entry_from_dict(item) for item in payload]
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, KeyError) as exc:
                 self._quarantine_unreadable_store(exc)
 
     def approve(
@@ -77,6 +77,31 @@ class LocalManualTestnetOrderAllowlistRepository:
         operator_label: str,
         reason: str,
     ) -> AllowlistEntry:
+        original_entries = list(self._entries)
+        matching_active_indexes = [
+            index
+            for index, entry in enumerate(self._entries)
+            if entry.strategy == strategy
+            and entry.symbol == symbol
+            and entry.status is AllowlistStatus.ACTIVE
+        ]
+        if matching_active_indexes:
+            canonical_index = matching_active_indexes[0]
+            entry = self._entries[canonical_index]
+            if len(matching_active_indexes) > 1:
+                duplicate_indexes = set(matching_active_indexes[1:])
+                self._entries = [
+                    existing
+                    for index, existing in enumerate(self._entries)
+                    if index not in duplicate_indexes
+                ]
+                try:
+                    self._persist()
+                except Exception:
+                    self._entries = original_entries
+                    raise
+            self._emit_audit("approve", entry, operator_label)
+            return entry
         now = datetime.now(UTC)
         entry = AllowlistEntry(
             entry_id=str(uuid4()),
@@ -88,8 +113,12 @@ class LocalManualTestnetOrderAllowlistRepository:
             created_at=now,
             updated_at=now,
         )
-        self._entries.insert(0, entry)
-        self._persist()
+        self._entries = [entry, *self._entries]
+        try:
+            self._persist()
+        except Exception:
+            self._entries = original_entries
+            raise
         self._emit_audit("approve", entry, operator_label)
         return entry
 
@@ -101,22 +130,43 @@ class LocalManualTestnetOrderAllowlistRepository:
         operator_label: str,
         reason: str,
     ) -> AllowlistEntry:
+        original_entries = list(self._entries)
         now = datetime.now(UTC)
-        for index, entry in enumerate(self._entries):
-            if entry.strategy == strategy and entry.symbol == symbol:
-                if entry.status is AllowlistStatus.REVOKED:
-                    return entry
-                updated = replace(
+        revoked_entry: AllowlistEntry | None = None
+        saw_matching_pair = False
+        updated_entries: list[AllowlistEntry] = []
+        for entry in self._entries:
+            if entry.strategy != strategy or entry.symbol != symbol:
+                updated_entries.append(entry)
+                continue
+            saw_matching_pair = True
+            if entry.status is AllowlistStatus.ACTIVE:
+                revoked_entry = replace(
                     entry,
                     status=AllowlistStatus.REVOKED,
                     updated_at=now,
                     revoked_at=now,
                     revocation_reason=reason,
                 )
-                self._entries[index] = updated
+                updated_entries.append(revoked_entry)
+                continue
+            revoked_entry = entry
+            updated_entries.append(entry)
+        if revoked_entry is not None and any(
+            entry.status is AllowlistStatus.ACTIVE
+            for entry in original_entries
+            if entry.strategy == strategy and entry.symbol == symbol
+        ):
+            self._entries = updated_entries
+            try:
                 self._persist()
-                self._emit_audit("revoke", updated, operator_label)
-                return updated
+            except Exception:
+                self._entries = original_entries
+                raise
+            self._emit_audit("revoke", revoked_entry, operator_label)
+            return revoked_entry
+        if revoked_entry is not None and saw_matching_pair:
+            return revoked_entry
         msg = "allowlist entry not found"
         raise ValueError(msg)
 
@@ -168,7 +218,9 @@ class LocalManualTestnetOrderAllowlistRepository:
         if self.audit_sink is not None:
             self.audit_sink(operation, entry, operator_label)
 
-    def _quarantine_unreadable_store(self, exc: OSError | ValueError | TypeError) -> None:
+    def _quarantine_unreadable_store(
+        self, exc: OSError | ValueError | TypeError | KeyError
+    ) -> None:
         if self.path is None:
             return
         quarantine_path = self.path.with_name(

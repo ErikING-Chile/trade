@@ -23,6 +23,7 @@ from trade_bot.api.routes import (
     get_manual_open_orders_transport,
     get_manual_order_cancel_transport,
     get_manual_order_status_transport,
+    get_manual_testnet_order_proposal_repository,
     get_paper_broker,
     get_ping_transport,
     get_readiness_checker,
@@ -30,6 +31,7 @@ from trade_bot.api.routes import (
 )
 from trade_bot.core.config import Settings, get_settings
 from trade_bot.main import create_app
+from trade_bot.operations.allowlist import LocalManualTestnetOrderAllowlistRepository
 from trade_bot.operations.approvals import LocalApprovalRepository
 from trade_bot.operations.artifact_reviews import (
     ArtifactReviewDecision,
@@ -2073,7 +2075,10 @@ async def test_authenticated_account_snapshot_success_returns_phase_30_shape_onl
             "/api/v1/operator/authenticated-read-only/account-snapshot",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
         )
-        audit_response = await client.get("/api/v1/operator/authenticated-read-only/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/authenticated-read-only/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -2308,7 +2313,10 @@ async def test_authenticated_account_snapshot_mapping_failure_response_and_audit
             "/api/v1/operator/authenticated-read-only/account-snapshot",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
         )
-        audit_response = await client.get("/api/v1/operator/authenticated-read-only/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/authenticated-read-only/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 502
     payload = response.json()["detail"]
@@ -2389,24 +2397,69 @@ async def test_manual_testnet_order_endpoints_require_operator_token_and_audit_a
                 },
             ),
         ]
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert [response.status_code for response in responses] == [403, 403, 403, 403, 403, 403]
     assert all(
         response.json()["detail"]["message"] == "Operator token is not configured"
         for response in responses
     )
-    assert audit_response.status_code == 200
-    assert audit_response.json()["count"] == 6
-    assert [record["operation"] for record in audit_response.json()["records"]] == [
-        "manual_limit_buy_place_confirmation",
-        "manual_order_cancel",
-        "manual_open_orders_list",
-        "manual_order_status_fetch",
-        "manual_limit_buy_preview",
-        "manual_limit_buy_preview_proposal",
-    ]
-    assert all(record["status"] == "auth_failure" for record in audit_response.json()["records"])
+    assert audit_response.status_code == 403
+    assert audit_response.json()["detail"] == "Operator token is not configured"
+
+
+async def test_operator_audit_endpoints_require_operator_token(tmp_path: Path) -> None:
+    _seed_manual_testnet_order_runtime_state(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        execution_mode="testnet",
+        operator_token=STRONG_OPERATOR_TOKEN,
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        run_records_file=str(tmp_path / "runs.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        unauthorized_operator = await client.get("/api/v1/operator/audit")
+        unauthorized_authenticated = await client.get(
+            "/api/v1/operator/authenticated-read-only/audit"
+        )
+        unauthorized_manual = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        authorized_operator = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+        authorized_authenticated = await client.get(
+            "/api/v1/operator/authenticated-read-only/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+        authorized_manual = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+
+    assert unauthorized_operator.status_code == 401
+    assert unauthorized_operator.json()["detail"] == "Invalid operator token"
+    assert unauthorized_authenticated.status_code == 401
+    assert unauthorized_authenticated.json()["detail"] == "Invalid operator token"
+    assert unauthorized_manual.status_code == 401
+    assert unauthorized_manual.json()["detail"] == "Invalid operator token"
+    assert authorized_operator.status_code == 200
+    assert authorized_authenticated.status_code == 200
+    assert authorized_manual.status_code == 200
 
 
 def _seed_manual_testnet_order_runtime_state(tmp_path: Path) -> None:
@@ -2639,6 +2692,7 @@ async def test_manual_testnet_order_place_endpoint_blocks_when_execution_flag_di
             "/api/v1/operator/manual-testnet-order/place",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json={
+                "strategy": "long_pullback",
                 "symbol": "BTCUSDT",
                 "side": "BUY",
                 "type": "LIMIT",
@@ -2689,7 +2743,10 @@ async def test_manual_testnet_order_signal_proposal_preview_is_local_only_and_ne
                 "clientOrderId": "signal-canary-1",
             },
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert proposal_response.status_code == 200
     payload = proposal_response.json()
@@ -2744,8 +2801,14 @@ async def test_strategy_signal_preview_returns_reasoning_without_auto_place(tmp_
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json={"marketSnapshot": _strategy_snapshot_payload(blocked=True)},
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
-        operator_audit_response = await client.get("/api/v1/operator/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+        operator_audit_response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
         status_response = await client.get("/api/v1/operator/status")
 
     assert response.status_code == 200
@@ -2804,7 +2867,10 @@ async def test_strategy_signal_preview_creates_confirmable_proposal_and_reuses_s
             json={"useStoredSnapshot": True},
         )
         status_response = await client.get("/api/v1/operator/status")
-        operator_audit_response = await client.get("/api/v1/operator/audit")
+        operator_audit_response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert first.status_code == 200
     assert second.status_code == 200
@@ -2905,7 +2971,10 @@ async def test_strategy_signal_preview_blocks_stale_stored_snapshot_reuse(tmp_pa
             json={"useStoredSnapshot": True},
         )
         status_response = await client.get("/api/v1/operator/status")
-        operator_audit_response = await client.get("/api/v1/operator/audit")
+        operator_audit_response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 409
     detail = response.json()["detail"]
@@ -3069,7 +3138,10 @@ async def test_manual_testnet_order_proposal_confirm_requires_auth_and_exact_pre
                 },
             },
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert proposal_response.status_code == 200
     assert unauthorized_confirm.status_code == 401
@@ -3130,7 +3202,10 @@ async def test_manual_testnet_order_allowlist_approve_endpoint_activates_pair_an
                 "operatorLabel": "operator-a",
             },
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     assert response.json()["status"] == "approved"
@@ -3236,7 +3311,10 @@ async def test_manual_testnet_order_allowlist_revoke_endpoint_flips_pair_and_aud
             "/api/v1/operator/manual-testnet-order/allowlist/status",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert revoke_response.status_code == 200
     assert revoke_response.json()["status"] == "revoked"
@@ -3506,7 +3584,10 @@ async def test_manual_testnet_order_proposal_confirm_fails_closed(
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json=confirmation_payload,
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert confirm_response.status_code == 409
     assert confirm_response.json()["detail"]["audit_record"]["status"] == "blocked"
@@ -3603,7 +3684,10 @@ async def test_manual_testnet_order_proposal_confirm_preserves_proposal_linkage_
                 },
             },
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert proposal_response.status_code == 200
     assert confirm_response.status_code in {502, 504}
@@ -3689,6 +3773,74 @@ async def test_manual_testnet_order_proposal_confirm_returns_bounded_detail(
     assert detail["audit_record"]["status"] == "blocked"
     assert detail["proposal_storage"]["degraded"] is True
     assert detail["proposal_storage"]["recovery_kind"] == "persist_failure"
+
+
+async def test_manual_testnet_order_place_requires_allowlisted_strategy_on_direct_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_bot.operations import manual_testnet_order_runtime as runtime_module
+
+    async def fixed_timestamp(*, timeout_seconds: float, transport: object | None = None) -> object:
+        del timeout_seconds, transport
+        return SignedRequestTimestamp(
+            timestamp_ms="1760000000789",
+            server_time_offset_ms=0,
+        )
+
+    monkeypatch.setattr(runtime_module, "resolve_signed_request_timestamp", fixed_timestamp)
+    _seed_manual_testnet_order_runtime_state(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        execution_mode="testnet",
+        operator_token=STRONG_OPERATOR_TOKEN,
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        run_records_file=str(tmp_path / "runs.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    transport_called = False
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_called
+        del url, headers, timeout_seconds
+        transport_called = True
+        return httpx.Response(
+            200,
+            json={"orderId": 1, "status": "NEW", "transactTime": 1760000000000},
+        )
+
+    app.dependency_overrides[get_manual_limit_buy_place_transport] = lambda: success_transport
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/operator/manual-testnet-order/place",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json={
+                "strategy": "long_pullback",
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "type": "LIMIT",
+                "quantity": "0.00100000",
+                "price": "25000.00",
+                "clientOrderId": "direct-place-needs-allowlist",
+            },
+        )
+
+    assert response.status_code == 403
+    assert "requires preview and explicit confirmation" in response.json()["detail"]["message"]
+    assert transport_called is False
 
 
 async def test_manual_testnet_order_place_success_shape_and_sanitization(
@@ -3793,12 +3945,21 @@ async def test_manual_testnet_order_place_success_shape_and_sanitization(
 
     app.dependency_overrides[get_manual_limit_buy_place_transport] = lambda: success_transport
     transport = ASGITransport(app=app)
+    LocalManualTestnetOrderAllowlistRepository(
+        tmp_path / "manual_testnet_order_allowlist.json"
+    ).approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trusted direct route",
+    )
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/api/v1/operator/manual-testnet-order/place",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json={
+                "strategy": "long_pullback",
                 "symbol": "BTCUSDT",
                 "side": "BUY",
                 "type": "LIMIT",
@@ -3807,7 +3968,10 @@ async def test_manual_testnet_order_place_success_shape_and_sanitization(
                 "clientOrderId": "place-canary-1",
             },
         )
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -3989,7 +4153,10 @@ async def test_manual_testnet_order_status_and_audit_surfaces_stay_available_wit
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         status_response = await client.get("/api/v1/operator/status")
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
         preview_response = await client.post(
             "/api/v1/operator/manual-testnet-order/preview",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
@@ -4102,12 +4269,21 @@ async def test_manual_testnet_order_place_http_detail_includes_bounded_exchange_
         filter_failure_transport
     )
     transport = ASGITransport(app=app)
+    LocalManualTestnetOrderAllowlistRepository(
+        tmp_path / "manual_testnet_order_allowlist.json"
+    ).approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trusted direct route",
+    )
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/api/v1/operator/manual-testnet-order/place",
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json={
+                "strategy": "long_pullback",
                 "symbol": "BTCUSDT",
                 "side": "BUY",
                 "type": "LIMIT",
@@ -4242,6 +4418,15 @@ async def test_manual_testnet_order_preserves_http_behavior_when_audit_write_fai
 
     app.dependency_overrides[get_manual_limit_buy_place_transport] = lambda: transport_fn
     transport = ASGITransport(app=app)
+    if scenario != "blocked":
+        LocalManualTestnetOrderAllowlistRepository(
+            tmp_path / "manual_testnet_order_allowlist.json"
+        ).approve(
+            strategy="long_pullback",
+            symbol="BTCUSDT",
+            operator_label="operator-a",
+            reason="Trusted direct route",
+        )
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         endpoint = (
@@ -4253,6 +4438,7 @@ async def test_manual_testnet_order_preserves_http_behavior_when_audit_write_fai
             endpoint,
             headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
             json={
+                "strategy": "long_pullback" if scenario != "blocked" else None,
                 "symbol": "BTCUSDT",
                 "side": "BUY",
                 "type": "LIMIT",
@@ -4261,7 +4447,10 @@ async def test_manual_testnet_order_preserves_http_behavior_when_audit_write_fai
             },
         )
         status_response = await client.get("/api/v1/operator/status")
-        audit_response = await client.get("/api/v1/operator/manual-testnet-order/audit")
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == expected_status_code
     payload = response.json()
@@ -5147,7 +5336,10 @@ async def test_operator_audit_view_combines_sources_and_is_sanitized(tmp_path: P
                 "reviewer_label": "reviewer-a",
             },
         )
-        response = await client.get("/api/v1/operator/audit")
+        response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -5428,6 +5620,7 @@ def _autopilot_operator_settings(tmp_path: Path) -> Settings:
         operational_pause_file=str(tmp_path / "pause.json"),
         autopilot_audit_file=str(tmp_path / "autopilot_audit.jsonl"),
         autopilot_state_file=str(tmp_path / "autopilot_state.json"),
+        market_data_audit_file=str(tmp_path / "market_data_audit.jsonl"),
         snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
     )
 
@@ -5804,7 +5997,10 @@ async def test_operator_audit_view_includes_autopilot_runtime_audits(
     transport = ASGITransport(app=app)
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/api/v1/operator/audit")
+        response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -5854,7 +6050,10 @@ async def test_operator_audit_view_reads_snapshot_builder_audit_records(
     transport = ASGITransport(app=app)
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/api/v1/operator/audit")
+        response = await client.get(
+            "/api/v1/operator/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -5897,3 +6096,261 @@ async def test_operator_status_exposes_autopilot_state_and_audit_storage(
     assert "autopilot_runtime_audit" in payload["audit"]["sources"]
     assert "market_data_runtime_audit" in payload["audit"]["sources"]
     assert "snapshot_builder_audit" in payload["audit"]["sources"]
+
+
+async def test_manual_testnet_order_proposal_confirm_single_use_under_concurrent_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_bot.operations import manual_testnet_order_runtime as runtime_module
+
+    async def fixed_timestamp(*, timeout_seconds: float, transport: object | None = None) -> object:
+        del timeout_seconds, transport
+        return SignedRequestTimestamp(
+            timestamp_ms="1760000000789",
+            server_time_offset_ms=0,
+        )
+
+    monkeypatch.setattr(runtime_module, "resolve_signed_request_timestamp", fixed_timestamp)
+    _seed_manual_testnet_order_runtime_state(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        execution_mode="testnet",
+        operator_token=STRONG_OPERATOR_TOKEN,
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        run_records_file=str(tmp_path / "runs.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    proposal_path = tmp_path / "manual_testnet_order_proposals.json"
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        proposal_response = await client.post(
+            "/api/v1/operator/manual-testnet-order/proposal-preview",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json={
+                "signalType": "long_pullback",
+                "entry": "25000.00",
+                "stop": "24500.00",
+                "target": "26000.00",
+            },
+        )
+        assert proposal_response.status_code == 200
+        proposal_payload = proposal_response.json()["proposal"]
+        proposal_id = proposal_payload["proposal_id"]
+        preview_payload = {
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "type": "LIMIT",
+            "quantity": "0.00100000",
+            "price": "25000.00",
+        }
+
+        transport_calls = 0
+
+        async def gated_transport(
+            url: str, headers: Mapping[str, str], timeout_seconds: float
+        ) -> httpx.Response:
+            nonlocal transport_calls
+            del url, headers, timeout_seconds
+            transport_calls += 1
+            if transport_calls == 1:
+                transport_entered.set()
+                await release_transport.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "symbol": "BTCUSDT",
+                    "orderId": 555666777,
+                    "clientOrderId": "concurrent-confirm-canary-1",
+                    "transactTime": 1760000000000,
+                    "status": "NEW",
+                },
+            )
+
+        app.dependency_overrides[get_manual_limit_buy_place_transport] = lambda: gated_transport
+
+        di_loaded = asyncio.Event()
+        release_di = asyncio.Event()
+        transport_entered = asyncio.Event()
+        release_transport = asyncio.Event()
+        loaded_repositories = 0
+
+        async def gated_proposal_provider() -> LocalManualTestnetOrderProposalRepository:
+            nonlocal loaded_repositories
+            repository = LocalManualTestnetOrderProposalRepository(proposal_path)
+            loaded_repositories += 1
+            if loaded_repositories == 2:
+                di_loaded.set()
+            await release_di.wait()
+            return repository
+
+        app.dependency_overrides[
+            get_manual_testnet_order_proposal_repository
+        ] = gated_proposal_provider
+
+        async def confirm_request() -> httpx.Response:
+            return await client.post(
+                "/api/v1/operator/manual-testnet-order/proposal-confirm",
+                headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+                json={
+                    "proposalId": proposal_id,
+                    "preview": preview_payload,
+                },
+            )
+
+        first_confirm = asyncio.create_task(confirm_request())
+        second_confirm = asyncio.create_task(confirm_request())
+        await asyncio.wait_for(di_loaded.wait(), timeout=10)
+        release_di.set()
+        await asyncio.wait_for(transport_entered.wait(), timeout=10)
+        release_transport.set()
+        first_response = await asyncio.wait_for(first_confirm, timeout=10)
+        second_response = await asyncio.wait_for(second_confirm, timeout=10)
+
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+
+    assert sorted([first_response.status_code, second_response.status_code]) == [200, 409]
+    assert transport_calls == 1
+    place_records = [
+        record
+        for record in audit_response.json()["records"]
+        if record["operation"] == "manual_limit_buy_place"
+    ]
+    assert len(place_records) == 1
+    assert place_records[0]["status"] == "succeeded"
+
+
+async def test_manual_testnet_order_proposal_confirm_allowlist_persist_failure_is_sanitized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_bot.api import routes
+    from trade_bot.operations import manual_testnet_order_runtime as runtime_module
+
+    class FailingPersistAllowlistRepository(LocalManualTestnetOrderAllowlistRepository):
+        def _persist(self) -> None:
+            raise OSError("disk full")
+
+    async def fixed_timestamp(*, timeout_seconds: float, transport: object | None = None) -> object:
+        del timeout_seconds, transport
+        return SignedRequestTimestamp(
+            timestamp_ms="1760000000789",
+            server_time_offset_ms=0,
+        )
+
+    monkeypatch.setattr(runtime_module, "resolve_signed_request_timestamp", fixed_timestamp)
+    monkeypatch.setattr(
+        routes,
+        "LocalManualTestnetOrderAllowlistRepository",
+        FailingPersistAllowlistRepository,
+    )
+    _seed_manual_testnet_order_runtime_state(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        execution_mode="testnet",
+        operator_token=STRONG_OPERATOR_TOKEN,
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        read_only_connectivity_audit_file=str(tmp_path / "connectivity_audit.json"),
+        snapshot_builder_audit_file=str(tmp_path / "snapshot_builder_audit.jsonl"),
+        operator_approvals_file=str(tmp_path / "approvals.json"),
+        artifact_reviews_file=str(tmp_path / "artifact_reviews.json"),
+        run_records_file=str(tmp_path / "runs.json"),
+        operational_pause_file=str(tmp_path / "pause.json"),
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        del url, headers, timeout_seconds
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "BTCUSDT",
+                "orderId": 555666777,
+                "clientOrderId": "allowlist-fail-canary-2",
+                "transactTime": 1760000000000,
+                "status": "NEW",
+            },
+        )
+
+    app.dependency_overrides[get_manual_limit_buy_place_transport] = lambda: success_transport
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        proposal_response = await client.post(
+            "/api/v1/operator/manual-testnet-order/proposal-preview",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json={
+                "signalType": "long_pullback",
+                "entry": "25000.00",
+                "stop": "24500.00",
+                "target": "26000.00",
+            },
+        )
+        assert proposal_response.status_code == 200
+        proposal_payload = proposal_response.json()["proposal"]
+        confirmation_payload = {
+            "proposalId": proposal_payload["proposal_id"],
+            "preview": {
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "type": "LIMIT",
+                "quantity": "0.00100000",
+                "price": "25000.00",
+            },
+        }
+        confirm_response = await client.post(
+            "/api/v1/operator/manual-testnet-order/proposal-confirm",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json=confirmation_payload,
+        )
+        retry_response = await client.post(
+            "/api/v1/operator/manual-testnet-order/proposal-confirm",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+            json=confirmation_payload,
+        )
+        audit_response = await client.get(
+            "/api/v1/operator/manual-testnet-order/audit",
+            headers={"Authorization": f"Bearer {STRONG_OPERATOR_TOKEN}"},
+        )
+
+    assert confirm_response.status_code == 503
+    detail = confirm_response.json()["detail"]
+    assert detail["message"] == (
+        "Manual testnet LIMIT BUY placement succeeded, but the trusted allowlist "
+        "approval could not be persisted; operator recovery required"
+    )
+    assert detail["audit_record"]["operation"] == "manual_testnet_order_allowlist_approve"
+    assert detail["audit_record"]["status"] == "blocked"
+    assert retry_response.status_code == 409
+    records = audit_response.json()["records"]
+    place_record = next(
+        record for record in records if record["operation"] == "manual_limit_buy_place"
+    )
+    assert place_record["status"] == "succeeded"
+    approve_failure_record = next(
+        record
+        for record in records
+        if record["operation"] == "manual_testnet_order_allowlist_approve"
+    )
+    failure_metadata = approve_failure_record["response_metadata"]
+    assert failure_metadata["placement_audit_id"] == place_record["audit_id"]
+    assert failure_metadata["placement_status"] == "succeeded"

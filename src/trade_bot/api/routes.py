@@ -223,6 +223,7 @@ class CreateRunEvidenceRequest(BaseModel):
 
 
 class ManualLimitBuyOrderRequestBody(BaseModel):
+    strategy: str | None = Field(default=None, max_length=40)
     symbol: str = Field(min_length=7, max_length=20)
     side: str = Field(min_length=3, max_length=10)
     type: str = Field(min_length=5, max_length=20)
@@ -1246,7 +1247,7 @@ async def get_operator_status(
     }
 
 
-@router.get("/api/v1/operator/audit")
+@router.get("/api/v1/operator/audit", dependencies=[Depends(require_operator_auth)])
 async def list_operator_audit(
     approvals: Annotated[LocalApprovalRepository, Depends(get_approval_repository)],
     artifact_reviews: Annotated[
@@ -1499,7 +1500,10 @@ async def get_authenticated_runtime_preflight(
     )
 
 
-@router.get("/api/v1/operator/authenticated-read-only/audit")
+@router.get(
+    "/api/v1/operator/authenticated-read-only/audit",
+    dependencies=[Depends(require_operator_auth)],
+)
 async def list_authenticated_read_only_audit(
     audits: Annotated[
         LocalAuthenticatedReadOnlyAuditRepository,
@@ -1529,7 +1533,10 @@ async def list_authenticated_read_only_audit(
     }
 
 
-@router.get("/api/v1/operator/manual-testnet-order/audit")
+@router.get(
+    "/api/v1/operator/manual-testnet-order/audit",
+    dependencies=[Depends(require_operator_auth)],
+)
 async def list_manual_testnet_order_audit(
     audits: Annotated[
         LocalManualTestnetOrderAuditRepository,
@@ -1974,6 +1981,10 @@ async def place_manual_testnet_order(
         LocalManualTestnetOrderAuditRepository,
         Depends(get_manual_testnet_order_audit_repository),
     ],
+    allowlist: Annotated[
+        LocalManualTestnetOrderAllowlistRepository,
+        Depends(get_manual_testnet_order_allowlist_repository),
+    ],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(operator_bearer)],
     transport: Annotated[
         ManualTestnetOrderTransport | None,
@@ -2002,6 +2013,8 @@ async def place_manual_testnet_order(
             runs=runs,
             pause=pause,
             audits=audits,
+            allowlist=allowlist,
+            strategy=request.strategy,
             transport=transport,
         )
     except ManualTestnetOrderRuntimeError as exc:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -93,6 +94,7 @@ from trade_bot.operations.manual_testnet_order_runtime import (
     ManualLimitBuyOrderRequest,
     ManualLimitBuyProposal,
     ManualLimitBuySignal,
+    ManualTestnetOrderAttemptResult,
     ManualTestnetOrderAttemptStatus,
     ManualTestnetOrderAuditRecord,
     ManualTestnetOrderLookup,
@@ -4740,6 +4742,186 @@ def test_manual_testnet_order_allowlist_mutations_invoke_audit_sink(tmp_path: Pa
     assert all(entry.operator_label in {"operator-a", "operator-b"} for _, entry, _ in recorded)
 
 
+def test_manual_testnet_order_allowlist_approve_is_idempotent_for_active_pair(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+
+    first = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trust after review",
+    )
+    second = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-b",
+        reason="Repeated approval must not duplicate the active pair",
+    )
+    reloaded = LocalManualTestnetOrderAllowlistRepository(path)
+
+    assert second.entry_id == first.entry_id
+    assert repository.has_active("long_pullback", "BTCUSDT") is True
+    assert len(repository.list_entries()) == 1
+    assert len(reloaded.list_entries()) == 1
+    assert reloaded.list_entries()[0].status is AllowlistStatus.ACTIVE
+
+
+def test_manual_testnet_order_allowlist_revoke_clears_duplicate_active_entries(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "entry_id": "entry-2",
+                    "strategy": "long_pullback",
+                    "symbol": "BTCUSDT",
+                    "status": "active",
+                    "operator_label": "operator-b",
+                    "reason": "duplicate",
+                    "created_at": "2026-08-01T00:01:00+00:00",
+                    "updated_at": "2026-08-01T00:01:00+00:00",
+                    "revoked_at": None,
+                    "revocation_reason": None,
+                },
+                {
+                    "entry_id": "entry-1",
+                    "strategy": "long_pullback",
+                    "symbol": "BTCUSDT",
+                    "status": "active",
+                    "operator_label": "operator-a",
+                    "reason": "original",
+                    "created_at": "2026-08-01T00:00:00+00:00",
+                    "updated_at": "2026-08-01T00:00:00+00:00",
+                    "revoked_at": None,
+                    "revocation_reason": None,
+                },
+            ],
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+
+    revoked = repository.revoke(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-c",
+        reason="Retract trust",
+    )
+
+    assert revoked.status is AllowlistStatus.REVOKED
+    assert repository.has_active("long_pullback", "BTCUSDT") is False
+    assert all(entry.status is AllowlistStatus.REVOKED for entry in repository.list_entries())
+
+
+def test_manual_testnet_order_allowlist_approve_rolls_back_in_memory_on_persist_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+
+    def fail_replace(source: str | bytes | Path, destination: str | bytes | Path) -> None:
+        del source, destination
+        raise OSError("disk full")
+
+    monkeypatch.setattr("trade_bot.operations.allowlist.os.replace", fail_replace)
+
+    with pytest.raises(OSError, match="disk full"):
+        repository.approve(
+            strategy="long_pullback",
+            symbol="BTCUSDT",
+            operator_label="operator-a",
+            reason="Trust after review",
+        )
+
+    assert repository.list_entries() == ()
+    assert repository.has_active("long_pullback", "BTCUSDT") is False
+    assert path.exists() is False
+
+
+def test_manual_testnet_order_allowlist_revoke_restores_active_state_on_persist_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+    approved = repository.approve(
+        strategy="long_pullback",
+        symbol="BTCUSDT",
+        operator_label="operator-a",
+        reason="Trust after review",
+    )
+
+    def fail_replace(source: str | bytes | Path, destination: str | bytes | Path) -> None:
+        del source, destination
+        raise OSError("disk full")
+
+    monkeypatch.setattr("trade_bot.operations.allowlist.os.replace", fail_replace)
+
+    with pytest.raises(OSError, match="disk full"):
+        repository.revoke(
+            strategy="long_pullback",
+            symbol="BTCUSDT",
+            operator_label="operator-b",
+            reason="Retract trust",
+        )
+
+    active_entries = [
+        entry
+        for entry in repository.list_entries()
+        if entry.strategy == "long_pullback" and entry.symbol == "BTCUSDT"
+    ]
+
+    assert repository.has_active("long_pullback", "BTCUSDT") is True
+    assert len(active_entries) == 1
+    assert active_entries[0].status is AllowlistStatus.ACTIVE
+    assert active_entries[0].entry_id == approved.entry_id
+    assert active_entries[0].revoked_at is None
+    reloaded_repository = LocalManualTestnetOrderAllowlistRepository(path)
+    assert reloaded_repository.has_active("long_pullback", "BTCUSDT") is True
+
+
+def test_manual_testnet_order_allowlist_quarantines_missing_required_keys(tmp_path: Path) -> None:
+    path = tmp_path / "manual_testnet_order_allowlist.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "entry_id": "missing-symbol",
+                    "strategy": "long_pullback",
+                    "status": "active",
+                    "operator_label": "operator-a",
+                    "reason": "broken payload",
+                    "created_at": "2026-08-01T00:00:00+00:00",
+                    "updated_at": "2026-08-01T00:00:00+00:00",
+                }
+            ],
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    repository = LocalManualTestnetOrderAllowlistRepository(path)
+    storage = repository.storage_status()
+
+    assert repository.list_entries() == ()
+    assert storage is not None
+    assert storage["degraded"] is True
+    assert storage["recovery_kind"] == "corrupt_store"
+    assert Path(cast(str, storage["quarantine_path"])).exists()
+    assert path.exists() is False
+
+
 async def test_manual_testnet_order_allowlist_approved_pair_auto_executes_without_confirm(
     tmp_path: Path,
 ) -> None:
@@ -5060,9 +5242,9 @@ async def test_manual_testnet_order_confirmed_placement_grants_allowlist_trust(
         if record.operation == "manual_testnet_order_allowlist_approve"
     )
     assert approve_record.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
-    assert cast("dict[str, object] | None", approve_record.response_metadata)[
-        "operator_label"
-    ] == "confirmed-preview-placement"
+    approve_metadata = approve_record.response_metadata
+    assert approve_metadata is not None
+    assert approve_metadata["operator_label"] == "confirmed-preview-placement"
 
 
 async def test_manual_testnet_order_persist_failure_writes_durable_fallback_and_marker(
@@ -6183,8 +6365,7 @@ def test_strategy_signal_preview_5m_mode_labels_entry_source_and_checks() -> Non
 
     price_basis = cast(dict[str, object], evaluation.explanation["price_basis"])
     assert price_basis["entry_source"] == "5m.close"
-    strategy_payload = cast(dict[str, object], evaluation.strategy)
-    passed_checks = cast(list[str], strategy_payload["passed_checks"])
+    passed_checks = cast(list[str], evaluation.strategy["passed_checks"])
     assert any(check == "1h candle is closed" for check in passed_checks)
     assert any(check == "5m candle is closed" for check in passed_checks)
     assert any(check == "5m momentum is improving" for check in passed_checks)
@@ -6745,3 +6926,303 @@ def test_pre_testnet_package_reports_production_auth_posture(
     assert auth_section.status is PreTestnetSectionStatus.PASSED
     assert "Production startup enforces strong operator auth" in auth_section.evidence
     assert "configured" not in " ".join(auth_section.evidence).lower()
+
+
+async def test_manual_testnet_order_proposal_consume_is_single_use_under_concurrent_access(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    proposal_path = tmp_path / "manual_testnet_order_proposals.json"
+    proposals = LocalManualTestnetOrderProposalRepository(proposal_path)
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    signal = ManualLimitBuySignal(
+        signal_type="long_pullback",
+        entry="25000.00",
+        stop="24500.00",
+        target="26000.00",
+    )
+    created_at = datetime.now(UTC)
+    request, _ = plan_manual_limit_buy_signal_preview(signal, created_at=created_at)
+    proposal_result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=signal,
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+    )
+    proposal_payload = cast(dict[str, object], proposal_result["proposal"])
+    proposal_id = str(proposal_payload["proposal_id"])
+    preview_digest = str(proposal_payload["preview_digest"])
+
+    barrier = threading.Barrier(2)
+    outcomes: list[ManualLimitBuyProposal | None] = []
+    failures: list[BaseException] = []
+
+    def consumer_worker() -> None:
+        repository = LocalManualTestnetOrderProposalRepository(proposal_path)
+        barrier.wait(timeout=10)
+        try:
+            outcomes.append(
+                repository.consume(
+                    proposal_id,
+                    preview_digest=preview_digest,
+                    now=datetime.now(UTC),
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - failure path
+            failures.append(exc)
+
+    workers = [threading.Thread(target=consumer_worker) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+
+    assert failures == []
+    assert sorted(outcome is not None for outcome in outcomes) == [False, True]
+    fresh_repository = LocalManualTestnetOrderProposalRepository(proposal_path)
+    assert fresh_repository.has_active(proposal_id, now=datetime.now(UTC)) is False
+    assert json.loads(proposal_path.read_text(encoding="utf-8")) == []
+
+
+async def test_manual_testnet_order_audit_append_preserves_all_records_under_concurrent_access(
+    tmp_path: Path,
+) -> None:
+    audit_path = tmp_path / "manual_testnet_order_audit.jsonl"
+    now = datetime.now(UTC)
+
+    def build_record(audit_id: str) -> ManualTestnetOrderAuditRecord:
+        return ManualTestnetOrderAuditRecord(
+            audit_id=audit_id,
+            phase="phase_42_controlled_signal_preview_confirmation",
+            record_kind="binance_spot_testnet_manual_order_lifecycle",
+            operation="manual_limit_buy_place",
+            endpoint_host="testnet.binance.vision",
+            endpoint_path="/api/v3/order",
+            execution_mode="testnet",
+            status=ManualTestnetOrderAttemptStatus.SUCCEEDED,
+            reason="success",
+            manual_testnet_order_runtime_enabled=True,
+            authenticated_read_only_gate_ready=True,
+            authenticated_transport_boundary_ready=True,
+            authenticated_transport_runtime_gate_ready=True,
+            authenticated_runtime_preflight_ready=True,
+            pre_testnet_ready=True,
+            runtime_testnet_ready=True,
+            operational_pause_active=False,
+            runtime_exchange_enabled=False,
+            credential_values_used=False,
+            signing_used=False,
+            timeout_seconds=1.0,
+            minimum_interval_seconds=120.0,
+            recv_window_ms=3000,
+            started_at=now,
+            completed_at=now,
+            duration_ms=1,
+        )
+
+    failures: list[BaseException] = []
+
+    def append_worker(audit_id: str) -> None:
+        repository = LocalManualTestnetOrderAuditRepository(audit_path)
+        try:
+            repository.append(build_record(audit_id))
+        except BaseException as exc:  # pragma: no cover - failure path
+            failures.append(exc)
+
+    workers = [
+        threading.Thread(target=append_worker, args=(f"concurrent-audit-{index}",))
+        for index in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+
+    assert failures == []
+    fresh_repository = LocalManualTestnetOrderAuditRepository(audit_path)
+    audit_ids = {record.audit_id for record in fresh_repository.list_records()}
+    assert audit_ids == {
+        "concurrent-audit-0",
+        "concurrent-audit-1",
+        "concurrent-audit-2",
+        "concurrent-audit-3",
+    }
+
+
+async def test_manual_testnet_order_rate_limit_holds_for_stale_placement_snapshot(
+    tmp_path: Path,
+) -> None:
+    approvals, artifact_reviews, runs, pause, _ = _seed_phase_39_repositories(tmp_path)
+    audit_path = tmp_path / "manual_testnet_order_audit.jsonl"
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    request = ManualLimitBuyOrderRequest(
+        symbol="BTCUSDT",
+        side="BUY",
+        order_type="LIMIT",
+        quantity="0.00100000",
+        price="25000.00",
+    )
+    transport_calls = 0
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        nonlocal transport_calls
+        del url, headers, timeout_seconds
+        transport_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "BTCUSDT",
+                "orderId": 555666777,
+                "clientOrderId": "rate-limit-canary-1",
+                "transactTime": 1760000000000,
+                "status": "NEW",
+            },
+        )
+
+    async def attempt(
+        repository: LocalManualTestnetOrderAuditRepository,
+    ) -> ManualTestnetOrderAttemptResult:
+        return await place_manual_limit_buy_order(
+            settings,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=repository,
+            transport=success_transport,
+        )
+
+    first_audits = LocalManualTestnetOrderAuditRepository(audit_path)
+    second_audits = LocalManualTestnetOrderAuditRepository(audit_path)
+    first_result = await attempt(first_audits)
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await attempt(second_audits)
+
+    assert first_result.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+    assert exc_info.value.status_code == 429
+    assert transport_calls == 1
+    fresh_repository = LocalManualTestnetOrderAuditRepository(audit_path)
+    statuses = [
+        record.status
+        for record in fresh_repository.list_records()
+        if record.operation == "manual_limit_buy_place"
+    ]
+    assert statuses.count(ManualTestnetOrderAttemptStatus.SUCCEEDED) == 1
+    assert statuses.count(ManualTestnetOrderAttemptStatus.RATE_LIMITED) == 1
+
+
+async def test_manual_testnet_order_confirm_allowlist_persist_failure_is_sanitized(
+    tmp_path: Path,
+) -> None:
+    class FailingPersistAllowlistRepository(LocalManualTestnetOrderAllowlistRepository):
+        def _persist(self) -> None:
+            raise OSError("disk full")
+
+    approvals, artifact_reviews, runs, pause, audits = _seed_phase_39_repositories(tmp_path)
+    allowlist = FailingPersistAllowlistRepository(tmp_path / "allowlist.json")
+    proposals = LocalManualTestnetOrderProposalRepository(tmp_path / "proposals.json")
+    settings = Settings(
+        execution_mode="testnet",
+        binance_api_key="placeholder-key",
+        binance_api_secret="placeholder-secret",
+        testnet_api_key="placeholder-key",
+        testnet_api_secret="placeholder-secret",
+        testnet_execution={"enabled": True},
+        manual_testnet_order_runtime={"enabled": True, "timeout_seconds": 1.0},
+    )
+    signal = ManualLimitBuySignal(
+        signal_type="long_pullback",
+        entry="25000.00",
+        stop="24500.00",
+        target="26000.00",
+    )
+    created_at = datetime.now(UTC)
+    request, _ = plan_manual_limit_buy_signal_preview(signal, created_at=created_at)
+    proposal_result = await propose_manual_limit_buy_signal_preview(
+        settings,
+        signal=signal,
+        approvals=approvals,
+        artifact_reviews=artifact_reviews,
+        runs=runs,
+        pause=pause,
+        audits=audits,
+        proposals=proposals,
+        allowlist=allowlist,
+    )
+    proposal_id = str(cast(dict[str, object], proposal_result["proposal"])["proposal_id"])
+
+    async def success_transport(
+        url: str, headers: Mapping[str, str], timeout_seconds: float
+    ) -> httpx.Response:
+        del url, timeout_seconds
+        assert headers == {"X-MBX-APIKEY": "placeholder-key"}
+        return httpx.Response(
+            200,
+            json={
+                "symbol": "BTCUSDT",
+                "orderId": 555666777,
+                "clientOrderId": "allowlist-fail-canary-1",
+                "transactTime": 1760000000000,
+                "status": "NEW",
+            },
+        )
+
+    with pytest.raises(ManualTestnetOrderRuntimeError) as exc_info:
+        await confirm_manual_limit_buy_signal_preview(
+            settings,
+            proposal_id=proposal_id,
+            request=request,
+            approvals=approvals,
+            artifact_reviews=artifact_reviews,
+            runs=runs,
+            pause=pause,
+            audits=audits,
+            proposals=proposals,
+            allowlist=allowlist,
+            transport=success_transport,
+        )
+
+    error = exc_info.value
+    assert error.status_code == 503
+    assert "placement succeeded" in error.args[0]
+    assert "recovery required" in error.args[0]
+    assert error.audit_record.operation == "manual_testnet_order_allowlist_approve"
+    assert error.audit_record.status is ManualTestnetOrderAttemptStatus.BLOCKED
+    records = audits.list_records()
+    place_record = next(
+        record for record in records if record.operation == "manual_limit_buy_place"
+    )
+    assert place_record.status is ManualTestnetOrderAttemptStatus.SUCCEEDED
+    approve_failure_record = next(
+        record
+        for record in records
+        if record.operation == "manual_testnet_order_allowlist_approve"
+    )
+    metadata = approve_failure_record.response_metadata
+    assert metadata is not None
+    assert metadata["placement_audit_id"] == place_record.audit_id
+    assert metadata["placement_status"] == "succeeded"
+    assert allowlist.has_active("long_pullback", "BTCUSDT") is False

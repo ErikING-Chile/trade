@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -86,6 +87,21 @@ _SENSITIVE_DIAGNOSTIC_TEXT_PATTERN = re.compile(
 )
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 _MAX_EXCHANGE_MESSAGE_LENGTH = 160
+
+# Shared serialization point for every local repository read-modify-write in this
+# module. Repository instances are created per request (one snapshot per request),
+# so cross-instance mutations must be serialized on a single module-level lock.
+_MANUAL_TESTNET_ORDER_STORE_LOCK = threading.Lock()
+
+# In-flight rate-limit reservations keyed by operation. A placement that passed
+# the local rate-limit check reserves its slot before the exchange round-trip so
+# a concurrent request cannot also pass the check. The reservation is released
+# once the placement attempt's audit record is durably captured: the main file
+# on a successful persist, or the fallback sink after a persist failure (the
+# record's completed_at is always >= the reservation time, so the persisted or
+# fallback anchor supersedes it). It is retained only when neither capture
+# succeeds, keeping placement fail-closed while nothing durable exists.
+_MANUAL_TESTNET_ORDER_RATE_LIMIT_RESERVATIONS: dict[str, datetime] = {}
 
 
 class ManualTestnetOrderAttemptStatus(StrEnum):
@@ -261,15 +277,47 @@ class LocalManualTestnetOrderAuditRepository:
         self._load_fallback_records()
 
     def append(self, record: ManualTestnetOrderAuditRecord) -> ManualTestnetOrderAuditRecord:
-        self._records.append(record)
-        try:
-            self._persist(record)
-        except (OSError, ValueError, TypeError) as exc:
-            self._capture_persist_failure(record, exc)
-        else:
-            self._clear_persist_failure_artifacts()
-            self._clear_degraded_state()
+        with _MANUAL_TESTNET_ORDER_STORE_LOCK:
+            self._reload_from_disk()
+            self._records.append(record)
+            try:
+                self._persist(record)
+            except (OSError, ValueError, TypeError) as exc:
+                self._capture_persist_failure(record, exc)
+                if self._fallback_sink_path is not None:
+                    # The record is durably captured in the fallback sink, so
+                    # fresh instances will observe it (or the degraded marker)
+                    # as the rate-limit anchor; the reservation is released.
+                    _MANUAL_TESTNET_ORDER_RATE_LIMIT_RESERVATIONS.pop(record.operation, None)
+            else:
+                self._clear_persist_failure_artifacts()
+                self._clear_degraded_state()
+                _MANUAL_TESTNET_ORDER_RATE_LIMIT_RESERVATIONS.pop(record.operation, None)
         return record
+
+    def _reload_from_disk(self) -> None:
+        """Re-read the main audit file and merge with in-memory records.
+
+        The merge keeps records that exist only in memory (e.g. appended after a
+        persist failure and captured in the fallback sink) while picking up
+        records persisted by concurrent repository instances. Disk records win
+        for the same audit_id.
+        """
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            disk_records = [
+                manual_testnet_order_audit_record_from_dict(json.loads(line))
+                for line in self.path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except (OSError, ValueError, TypeError) as exc:
+            disk_records = []
+            self._quarantine_unreadable_store(exc)
+        known_ids = {record.audit_id for record in disk_records}
+        self._records = list(disk_records) + [
+            record for record in self._records if record.audit_id not in known_ids
+        ]
 
     def list_records(self) -> tuple[ManualTestnetOrderAuditRecord, ...]:
         return tuple(self._records)
@@ -298,6 +346,33 @@ class LocalManualTestnetOrderAuditRepository:
                 return datetime.now(UTC)
             return None
         return max(matching, key=lambda record: record.completed_at).completed_at
+
+    def claim_rate_limit_slot(
+        self,
+        operation: str,
+        minimum_interval_seconds: float,
+    ) -> bool:
+        """Atomically check the rate limit and reserve the slot if available.
+
+        The check runs under the store lock against a fresh disk snapshot so a
+        concurrent placement that already passed the check (and either persisted
+        its audit record or holds an in-flight reservation) is observed. Returns
+        True when the caller may proceed; the reservation is released when the
+        placement audit record is persisted.
+        """
+        with _MANUAL_TESTNET_ORDER_STORE_LOCK:
+            self._reload_from_disk()
+            persisted_anchor = self.rate_limit_anchor(operation)
+            reservation = _MANUAL_TESTNET_ORDER_RATE_LIMIT_RESERVATIONS.get(operation)
+            effective_anchor = persisted_anchor
+            if reservation is not None and (
+                persisted_anchor is None or reservation > persisted_anchor
+            ):
+                effective_anchor = reservation
+            if _is_rate_limited(effective_anchor, minimum_interval_seconds):
+                return False
+            _MANUAL_TESTNET_ORDER_RATE_LIMIT_RESERVATIONS[operation] = datetime.now(UTC)
+            return True
 
     def storage_status(self) -> dict[str, object] | None:
         if self.path is None:
@@ -548,21 +623,23 @@ class LocalManualTestnetOrderProposalRepository:
             "Manual testnet proposal storage requires operator recovery before "
             "proposal preview can continue"
         )
-        previous = self._records.get(proposal.proposal_id)
-        self._records[proposal.proposal_id] = proposal
-        try:
-            self._persist()
-        except (OSError, ValueError, TypeError) as exc:
-            if previous is None:
-                del self._records[proposal.proposal_id]
-            else:
-                self._records[proposal.proposal_id] = previous
-            self._capture_persist_failure(exc)
-            raise self._proposal_store_error(
-                "Manual testnet proposal storage failed closed during proposal "
-                "preview; operator recovery required"
-            ) from exc
-        self._clear_recovery_state()
+        with _MANUAL_TESTNET_ORDER_STORE_LOCK:
+            self._reload_from_disk()
+            previous = self._records.get(proposal.proposal_id)
+            self._records[proposal.proposal_id] = proposal
+            try:
+                self._persist()
+            except (OSError, ValueError, TypeError) as exc:
+                if previous is None:
+                    del self._records[proposal.proposal_id]
+                else:
+                    self._records[proposal.proposal_id] = previous
+                self._capture_persist_failure(exc)
+                raise self._proposal_store_error(
+                    "Manual testnet proposal storage failed closed during proposal "
+                    "preview; operator recovery required"
+                ) from exc
+            self._clear_recovery_state()
         return proposal
 
     def consume(
@@ -576,24 +653,59 @@ class LocalManualTestnetOrderProposalRepository:
             "Manual testnet proposal storage requires operator recovery before "
             "proposal confirmation can continue"
         )
-        self._purge_expired(now=now, persist=False)
-        proposal = self._records.get(proposal_id)
-        if proposal is None:
-            return None
-        if proposal.preview_digest != preview_digest:
-            return None
-        del self._records[proposal_id]
-        try:
-            self._persist()
-        except (OSError, ValueError, TypeError) as exc:
-            self._records[proposal_id] = proposal
-            self._capture_persist_failure(exc)
-            raise self._proposal_store_error(
-                "Manual testnet proposal storage failed closed during proposal "
-                "confirmation; operator recovery required"
-            ) from exc
-        self._clear_recovery_state()
+        with _MANUAL_TESTNET_ORDER_STORE_LOCK:
+            self._reload_from_disk()
+            self._purge_expired(now=now, persist=False)
+            proposal = self._records.get(proposal_id)
+            if proposal is None:
+                return None
+            if proposal.preview_digest != preview_digest:
+                return None
+            del self._records[proposal_id]
+            try:
+                self._persist()
+            except (OSError, ValueError, TypeError) as exc:
+                self._records[proposal_id] = proposal
+                self._capture_persist_failure(exc)
+                raise self._proposal_store_error(
+                    "Manual testnet proposal storage failed closed during proposal "
+                    "confirmation; operator recovery required"
+                ) from exc
+            self._clear_recovery_state()
         return proposal
+
+    def _reload_from_disk(self) -> None:
+        """Replace the in-memory snapshot with the on-disk proposal state.
+
+        The proposal store has no fallback-sink semantics, so the per-request
+        in-memory snapshot is always either a stale copy of disk state or the
+        current instance's own authoritative mutations (persisted or rolled
+        back). Replacing it under the store lock makes consume/create observe
+        mutations persisted by other (per-request) repository instances, so a
+        single-use proposal cannot be consumed twice and concurrent previews
+        cannot lose proposals.
+        """
+        if self.path is None:
+            return
+        if not self.path.exists():
+            self._records = {}
+            return
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(payload, list):
+                msg = "proposal store payload is invalid"
+                raise ValueError(msg)
+            disk_records: dict[str, ManualLimitBuyProposal] = {}
+            for item in payload:
+                if not isinstance(item, dict):
+                    msg = "proposal store payload is invalid"
+                    raise ValueError(msg)
+                proposal = manual_limit_buy_proposal_from_dict(item)
+                disk_records[proposal.proposal_id] = proposal
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            disk_records = {}
+            self._quarantine_unreadable_store(exc)
+        self._records = disk_records
 
     def has_active(self, proposal_id: str, *, now: datetime) -> bool:
         self._purge_expired(now=now, persist=False)
@@ -880,8 +992,10 @@ async def place_manual_limit_buy_order(
     )
     started_at = datetime.now(UTC)
     allowlist_active: bool | None = None
-    if allowlist is not None and strategy is not None:
-        allowlist_active = allowlist.has_active(strategy, request.symbol)
+    if allowlist is not None:
+        allowlist_active = (
+            False if strategy is None else allowlist.has_active(strategy, request.symbol)
+        )
     blocked_reason = _blocked_reason(
         settings=settings,
         pause_state=gate_state.pause_state,
@@ -918,8 +1032,8 @@ async def place_manual_limit_buy_order(
                 else 403
             ),
         )
-    if _is_rate_limited(
-        audits.rate_limit_anchor(operation),
+    if not audits.claim_rate_limit_slot(
+        operation,
         settings.manual_testnet_order_runtime.minimum_interval_seconds,
     ):
         record = audits.append(
@@ -1681,12 +1795,41 @@ async def confirm_manual_limit_buy_signal_preview(
         server_time_transport=server_time_transport,
     )
     if allowlist is not None:
-        entry = allowlist.approve(
-            strategy=proposal.signal.signal_type,
-            symbol=request.symbol,
-            operator_label="confirmed-preview-placement",
-            reason="First confirmed placement grants trusted auto-execute for this pair",
-        )
+        try:
+            entry = allowlist.approve(
+                strategy=proposal.signal.signal_type,
+                symbol=request.symbol,
+                operator_label="confirmed-preview-placement",
+                reason="First confirmed placement grants trusted auto-execute for this pair",
+            )
+        except OSError as exc:
+            failure_reason = (
+                "Manual testnet LIMIT BUY placement succeeded, but the trusted allowlist "
+                "approval could not be persisted; operator recovery required"
+            )
+            failure_record = audit_manual_testnet_order_local_failure(
+                settings,
+                approvals=approvals,
+                artifact_reviews=artifact_reviews,
+                runs=runs,
+                pause=pause,
+                audits=audits,
+                operation="manual_testnet_order_allowlist_approve",
+                reason=failure_reason,
+                response_metadata={
+                    "placement_audit_id": result.audit_record.audit_id,
+                    "placement_status": result.status.value,
+                    "strategy": proposal.signal.signal_type,
+                    "symbol": request.symbol,
+                    "persist_error": str(exc),
+                },
+            )
+            raise ManualTestnetOrderRuntimeError(
+                message=failure_reason,
+                audit_record=failure_record,
+                audit_storage=audits.storage_status(),
+                status_code=503,
+            ) from exc
         audit_manual_testnet_order_allowlist_mutation(
             settings,
             audits=audits,
